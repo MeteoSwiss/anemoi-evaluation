@@ -34,6 +34,7 @@ from anemoi.evaluation.config import AnemoiDatasetConfig
 from anemoi.evaluation.config import BinsConfig
 from anemoi.evaluation.config import EvaluationConfig
 from anemoi.evaluation.config import InitTimesRange
+from anemoi.evaluation.config import PerDataset
 from anemoi.evaluation.config import build_region
 from anemoi.evaluation.config import build_weights
 from anemoi.evaluation.config import config_dataset_names
@@ -969,6 +970,7 @@ def build(
             if isinstance(forecast, InferenceForecastSource) and forecast.multi_dataset
             else forecast,
             forecast_name,
+            f"targets.datasets.{name}.anemoi_dataset" if isinstance(config.targets, PerDataset) else None,
         )
         for name in names
     }
@@ -1022,9 +1024,11 @@ def build(
     return evaluation
 
 
-def _targets_from_config(block: object, forecast: ForecastSource | None, name: str) -> TargetSource:
+def _targets_from_config(
+    block: object, forecast: ForecastSource | None, name: str, where: str | None = None
+) -> TargetSource:
     """The configured target source; without an `anemoi_dataset` mapping, the dataset the forecast source `name`
-    shares."""
+    shares. `where` is the block's place in the config, `targets.anemoi_dataset` by default."""
     options = block.anemoi_dataset if block is not None else AnemoiDatasetConfig()
     settings = {"prefetch": options.prefetch, "cache_bytes": options.cache_bytes}
     kwargs = options.open_dataset_kwargs()
@@ -1033,7 +1037,7 @@ def _targets_from_config(block: object, forecast: ForecastSource | None, name: s
     if forecast is None:
         raise ValueError("the targets block needs a dataset when the forecast source has none to share")
     if not hasattr(forecast, "dataset_args_kwargs"):
-        raise ValueError(f"the forecast source {name} shares no dataset, give targets.anemoi_dataset")
+        raise ValueError(f"the forecast source {name} shares no dataset, give {where or 'targets.anemoi_dataset'}")
     return DatasetTargets.from_forecast(forecast, **settings)
 
 
