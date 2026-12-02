@@ -51,34 +51,42 @@ def _exactly_one(model: BaseModel, what: str) -> None:
 
 
 def plugin_distribution(registry: Registry, name: str) -> tuple[str, str] | None:
-    """Name and version of the distribution whose entry point registers `name` in `registry`, None when none does."""
+    """Name and version of the distribution whose entry point registers `name` in `registry`, None when none does;
+    the Registry loads its groups shortest first and keeps the last one registered, so the search runs backwards."""
     bits = registry.package.split(".")
-    for index in range(1, len(bits)):  # the registry's groups, e.g. anemoi.forecasts and anemoi.evaluation.forecasts
-        group = ".".join([bits[0], *bits[1:index], bits[-1]])
-        for entry_point in entry_points(group=group):
+    groups = [".".join([bits[0], *bits[1:index], bits[-1]]) for index in range(1, len(bits))]
+    for group in reversed(groups):  # e.g. anemoi.evaluation.forecasts, then anemoi.forecasts
+        for entry_point in reversed(list(entry_points(group=group))):
             if entry_point.name.replace("-", "_") == name and entry_point.dist is not None:
                 return entry_point.dist.name, entry_point.dist.version
     return None
 
 
-def registered_sources(value: object, builtins: Iterable[str], registry: Registry, what: str) -> object:
-    """A source block with its keys in canonical underscore form and every key that is not one of `builtins` looked up
-    in `registry`, its null arguments as `{}`; the built-in keys never touch the registry."""
+def _registered_sources(value: object, built_in: Iterable[str], registry: Registry, what: str) -> object:
+    """A source block with its keys in canonical underscore form and every key that is not one of `built_in` looked up
+    in `registry`, its null arguments as `{}`; the built-in keys never touch the registry, and only a registered name
+    may be spelled with dashes."""
     if not isinstance(value, dict):
         return value
-    builtins = list(builtins)
+    built_in = list(built_in)
     canonical = {}
     for key, kwargs in value.items():
         name = str(key).replace("-", "_")
         if name in canonical:
             raise ValueError(f"{what} gives {name!r} twice, spelled with dashes and with underscores")
-        if name not in builtins:
+        if name in built_in:
+            if str(key) != name:
+                raise ValueError(
+                    f"write {what}.{name}, not {what}.{key}: built-in sources are spelled with underscores"
+                )
+        else:
             factory = registry.lookup(name, return_none=True)
             if factory is None:
                 registered = sorted(entry.replace("-", "_") for entry in registry.registered)
+                hint = f"the registered ones {registered}" if registered else "none is registered"
                 raise ValueError(
-                    f"unknown {what} source {name!r}: the built-in ones are {builtins}, "
-                    f"the registered ones {registered or 'none'}"
+                    f"unknown {what} source {name!r}: the built-in ones are {built_in}, {hint}; a plugin registers "
+                    f"its name under the entry-point group {registry.package} once installed in this environment"
                 )
             if isinstance(factory, Error):
                 distribution = plugin_distribution(registry, name)
@@ -208,7 +216,7 @@ class ForecastConfig(_Model):
     @model_validator(mode="before")
     @classmethod
     def _registered(cls, value: object) -> object:
-        return registered_sources(value, cls.model_fields, forecasts.registry(), "forecast")
+        return _registered_sources(value, cls.model_fields, forecasts.registry(), "forecast")
 
     @model_validator(mode="after")
     def _one_source(self) -> ForecastConfig:
