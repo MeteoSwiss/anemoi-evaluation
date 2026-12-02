@@ -33,9 +33,6 @@
 
 * A forecast source that shares no dataset, given from Python without `targets.anemoi_dataset`, is refused
   with a message naming the block to give instead of an `AttributeError`.
-
-### Fixes
-
 * `spherical_voronoi` weights work with anemoi-graphs main, where `compute_area_weights` became private, as well
   as with earlier releases.
 
