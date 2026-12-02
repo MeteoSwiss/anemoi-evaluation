@@ -24,6 +24,7 @@ from anemoi.utils.dates import frequency_to_string
 from anemoi.utils.dates import frequency_to_timedelta
 from anemoi.utils.humanize import compress_dates
 
+from anemoi.evaluation import forecasts
 from anemoi.evaluation import metrics as metrics_module
 from anemoi.evaluation import regions as regions_module
 from anemoi.evaluation.aggregation import AggregationState
@@ -897,8 +898,10 @@ def _forecast_views(
         return dict.fromkeys(names, forecast), None
     if config.forecast.linear_interpolation is not None:
         spec, baseline = config.forecast.linear_interpolation, LinearInterpolationForecastSource
-    else:
+    elif config.forecast.persistence is not None:
         spec, baseline = config.forecast.persistence, PersistenceForecastSource
+    else:  # build() creates the inference and registered sources before the targets
+        raise ValueError("the configured forecast source was not built")
     return {name: baseline(targets[name], spec.timestep, spec.members) for name in names}, None
 
 
@@ -937,8 +940,12 @@ def build(
 ) -> Evaluation | MultiEvaluation:
     """An `Evaluation`, or a `MultiEvaluation` when the run scores multiple datasets; see `Evaluation.from_config`."""
     config = load_config(config)
+    registered = config.forecast.registered() if forecast is None else None
     if forecast is None and config.forecast.anemoi_inference is not None:
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
+    elif registered is not None:
+        forecast = forecasts.registry().lookup(registered[0])(**registered[1])
+    forecast_name = registered[0] if registered is not None else type(forecast).__name__
     available = _dataset_names(config, forecast, targets)
     names = _selected_datasets(config, available)
     skipped = [name for name in available if name not in names]
@@ -961,6 +968,7 @@ def build(
             forecast.datasets[name]
             if isinstance(forecast, InferenceForecastSource) and forecast.multi_dataset
             else forecast,
+            forecast_name,
         )
         for name in names
     }
@@ -1014,8 +1022,9 @@ def build(
     return evaluation
 
 
-def _targets_from_config(block: object, forecast: ForecastSource | None) -> TargetSource:
-    """The configured target source; without an `anemoi_dataset` mapping, the forecast source's own dataset."""
+def _targets_from_config(block: object, forecast: ForecastSource | None, name: str) -> TargetSource:
+    """The configured target source; without an `anemoi_dataset` mapping, the dataset the forecast source `name`
+    shares."""
     options = block.anemoi_dataset if block is not None else AnemoiDatasetConfig()
     settings = {"prefetch": options.prefetch, "cache_bytes": options.cache_bytes}
     kwargs = options.open_dataset_kwargs()
@@ -1023,6 +1032,8 @@ def _targets_from_config(block: object, forecast: ForecastSource | None) -> Targ
         return DatasetTargets(**kwargs, **settings)
     if forecast is None:
         raise ValueError("the targets block needs a dataset when the forecast source has none to share")
+    if not hasattr(forecast, "dataset_args_kwargs"):
+        raise ValueError(f"the forecast source {name} shares no dataset, give targets.anemoi_dataset")
     return DatasetTargets.from_forecast(forecast, **settings)
 
 
