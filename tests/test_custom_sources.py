@@ -1,5 +1,7 @@
 import datetime
+import sys
 
+import anemoi.utils.registry
 import numpy as np
 import pytest
 import xarray as xr
@@ -57,7 +59,8 @@ class SharedForecast(KwargsForecast):
 
 @pytest.fixture
 def registry(monkeypatch):
-    """A fresh forecast-source registry in place of the package's."""
+    """A fresh forecast-source registry in place of the package's; its first lookup imports any installed plugin."""
+    monkeypatch.setattr(anemoi.utils.registry, "_BY_KIND", {})
     fresh = Registry(forecasts.__name__)
     monkeypatch.setattr(forecasts, "registry", lambda: fresh)
     return fresh
@@ -84,6 +87,8 @@ def test_registered_names_validate(registry, monkeypatch):
         load_config({**CONFIG, "forecast": {"kwargs_fake": 3}})
     with pytest.raises(ValidationError, match="twice"):
         load_config({**CONFIG, "forecast": {"kwargs_fake": {}, "kwargs-fake": {}}})
+    with pytest.raises(ValidationError, match="write forecast.anemoi_inference, not forecast.anemoi-inference"):
+        load_config({**CONFIG, "forecast": {"anemoi-inference": INFERENCE["anemoi_inference"]}})
     with pytest.raises(ValidationError, match="exactly one source"):
         load_config({**CONFIG, "forecast": {"kwargs_fake": {}, **PERSISTENCE}})
     with pytest.raises(ValueError, match="from_checkpoint"):
@@ -102,7 +107,9 @@ def test_registered_names_validate(registry, monkeypatch):
         load_config({**CONFIG, "forecast": {"persistence": None}})
 
 
-def test_entry_points(tmp_path, monkeypatch):
+def test_entry_points(tmp_path, monkeypatch, request):
+    monkeypatch.setattr(anemoi.utils.registry, "_BY_KIND", {})
+    request.addfinalizer(lambda: sys.modules.pop("custom_source_plugin", None))
     (tmp_path / "custom_source_plugin.py").write_text(
         "class Source:\n    def __init__(self, **kwargs):\n        pass\n"
     )
@@ -124,14 +131,17 @@ def test_entry_points(tmp_path, monkeypatch):
     assert fresh.lookup("plugin_source").__module__ == "custom_source_plugin"
     with pytest.raises(ValidationError, match=r"'broken_source' \(from custom-source-plugin 1.2.3\).*xyz"):
         load_config({**CONFIG, "forecast": {"broken_source": {}}})
-    with pytest.raises(ValidationError, match=r"registered ones \['broken_source', 'plugin_source'\]"):
+    with pytest.raises(ValidationError) as unknown:  # the fresh registry also sees any plugin installed in the venv
         load_config({**CONFIG, "forecast": {"nope": {}}})
+    assert "'broken_source'" in str(unknown.value) and "'plugin_source'" in str(unknown.value)
 
 
 def test_registered_source_end_to_end(registry, monkeypatch):
     registry.register("kwargs_fake", KwargsForecast)
-    evaluation = Evaluation.from_config(CONFIG, targets=make_targets(1))
+    dated = {**CONFIG, "forecast": {"kwargs-fake": {"seed": 1, "members": 2, "label": datetime.date(2024, 1, 2)}}}
+    evaluation = Evaluation.from_config(dated, targets=make_targets(1))
     assert isinstance(evaluation.forecast, KwargsForecast) and evaluation.forecast.members == 2
+    assert evaluation.forecast.label == "2024-01-02"  # the JSON form, as a re-run from the recorded config gets it
     state = evaluation.run()
     result = state.to_xarray(evaluation.metrics)
     by_hand = Evaluation.from_config(CONFIG, forecast=KwargsForecast(seed=1, members=2), targets=make_targets(1))
@@ -139,13 +149,17 @@ def test_registered_source_end_to_end(registry, monkeypatch):
 
     recorded = load_config(yaml.safe_load(state.attrs["config"]))
     assert recorded.model_dump(mode="json", exclude_none=True) == evaluation.to_config()
-    assert evaluation.to_config()["forecast"] == {"kwargs_fake": {"seed": 1, "members": 2}}
+    assert evaluation.to_config()["forecast"] == {"kwargs_fake": {"seed": 1, "members": 2, "label": "2024-01-02"}}
     rerun = Evaluation.from_config(recorded, targets=make_targets(1))
-    assert rerun.to_config() == evaluation.to_config()
+    assert rerun.to_config() == evaluation.to_config() and rerun.forecast.label == "2024-01-02"
     xr.testing.assert_equal(result, rerun.run().to_xarray(rerun.metrics))
 
     with pytest.raises(ValueError, match="kwargs_fake shares no dataset, give targets.anemoi_dataset"):
         Evaluation.from_config(CONFIG)
+    with pytest.raises(ValueError, match="give targets.datasets.a.anemoi_dataset"):
+        Evaluation.from_config(
+            {**CONFIG, "targets": {"datasets": {"a": {"anemoi_dataset": {}}, "b": {"anemoi_dataset": {}}}}}
+        )
     registry.register("shared_fake", SharedForecast)
     monkeypatch.setattr(DatasetTargets, "from_forecast", staticmethod(lambda forecast, **settings: forecast.targets))
     shared = Evaluation.from_config({**CONFIG, "forecast": {"shared_fake": {"seed": 1, "members": 2}}})
