@@ -20,6 +20,17 @@ BIN_ALL = "all"
 TIMING_ATTRS = ("time_model_s", "time_target_s", "time_target_read_s", "time_statistics_s", "time_total_s")
 COUNT_ATTRS = ("target_reads", "target_cache_hits", "model_calls")
 MAX_ATTRS = ("peak_gpu_memory_bytes",)
+# every attr the evaluation writes itself, so a forecast source's provenance() cannot give one
+RESULT_ATTRS = frozenset(
+    (
+        *("members", "dataset", "metrics", "bin_kind", "bin_by", "init_times", "lead_time"),
+        *("shard", "member_ranks", "merged_from", "config", "package_versions"),
+        *("climatology", "climatology_nonfinite_nodes", "target_prefetch"),
+        *TIMING_ATTRS,
+        *COUNT_ATTRS,
+        *MAX_ATTRS,
+    )
+)
 _DIMS = ("lead_time", "bin", "variable", "region")
 _STATE_DIMS = ("lead_time", "state_bin", "variable", "region")
 _STATE_SUM = "state_sum_"

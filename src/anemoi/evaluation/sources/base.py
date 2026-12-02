@@ -78,12 +78,15 @@ class ForecastSource(Protocol):
         ...
 
     def provenance(self) -> dict:
-        """Result-file attrs identifying the model, e.g. the checkpoint path."""
+        """Result-file attrs identifying the model, e.g. the checkpoint path: keys plain identifiers and none of the
+        attrs the evaluation writes itself, values a str, an int or a float32/float64 scalar; an item that breaks these
+        rules is left out with a warning."""
         ...
 
     @property
-    def stats(self) -> dict:
-        """Counters for the result attrs, e.g. forcings computed and served from a cache; may be empty."""
+    def stats(self) -> dict[str, int]:
+        """Counters for the result attrs, e.g. forcings computed and served from a cache; may be empty. Keys follow the
+        `provenance()` rules, values are ints; an item that breaks these rules is left out with a warning."""
         ...
 
     def describe(self) -> dict:
@@ -212,8 +215,8 @@ class ForecastSourceBase:
         return {}
 
     @property
-    def stats(self) -> dict:
-        """Counters for the result attrs; none by default."""
+    def stats(self) -> dict[str, int]:
+        """Counters for the result attrs, under the protocol's rules; none by default."""
         return {}
 
     def describe(self) -> dict:

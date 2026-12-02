@@ -8,8 +8,11 @@ import itertools
 import json
 import logging
 import math
+import re
 import time
+from collections.abc import Collection
 from collections.abc import Iterator
+from collections.abc import Mapping
 from functools import cached_property
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version
@@ -24,6 +27,7 @@ from anemoi.utils.dates import frequency_to_string
 from anemoi.utils.dates import frequency_to_timedelta
 from anemoi.utils.humanize import compress_dates
 
+from anemoi.evaluation import forecasts
 from anemoi.evaluation import metrics as metrics_module
 from anemoi.evaluation import regions as regions_module
 from anemoi.evaluation.aggregation import AggregationState
@@ -33,13 +37,16 @@ from anemoi.evaluation.config import AnemoiDatasetConfig
 from anemoi.evaluation.config import BinsConfig
 from anemoi.evaluation.config import EvaluationConfig
 from anemoi.evaluation.config import InitTimesRange
+from anemoi.evaluation.config import PerDataset
 from anemoi.evaluation.config import build_region
 from anemoi.evaluation.config import build_weights
 from anemoi.evaluation.config import config_dataset_names
 from anemoi.evaluation.config import load_config
 from anemoi.evaluation.config import per_dataset
+from anemoi.evaluation.config import plugin_distribution
 from anemoi.evaluation.frame import Frame
 from anemoi.evaluation.metrics import Metric
+from anemoi.evaluation.output import RESULT_ATTRS
 from anemoi.evaluation.sources.anemoi_dataset import DatasetTargets
 from anemoi.evaluation.sources.anemoi_inference import DatasetForecast
 from anemoi.evaluation.sources.anemoi_inference import InferenceForecastSource
@@ -65,6 +72,10 @@ DEFAULT_DATASET = "data"
 PACKAGES = ("anemoi-evaluation", "anemoi-inference", "anemoi-models", "anemoi-graphs", "anemoi-datasets", "torch")
 # benchmarks.md sections 7 and 9: about 90 s of cold-node startup plus about 15 s of first-call overheads.
 STARTUP_SECONDS = 105.0
+# a result attr name a forecast source may give: a letter, then letters, digits or underscores
+_ATTR_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+# the attrs a registered source may not give: the evaluation's own, and `forecast`, which names the source
+_REGISTERED_RESERVED = RESULT_ATTRS | {"forecast"}
 
 
 def init_times(
@@ -194,6 +205,9 @@ class Evaluation:
         self.member_group: MemberGroup | None = None
         self._block = slice(None)
         self._config: EvaluationConfig | None = None
+        self._source_name = type(forecast).__name__  # build() gives the config's name for a source it builds
+        self._plugin: tuple[str, str] | None = None  # distribution and version of a registered source
+        self._registered = False  # whether build() built a registered source, which the `forecast` attr names
 
     @property
     def scored_variables(self) -> list[str]:
@@ -208,8 +222,7 @@ class Evaluation:
         split = getattr(self.forecast, "split_members", None)
         if split is None:
             raise ValueError(
-                f"{type(self.forecast).__name__} cannot split its members over ranks, only an anemoi_inference "
-                "forecast can"
+                f"{self._source_name} cannot split its members over ranks, only an anemoi_inference forecast can"
             )
         split(group)
         self.member_group = group
@@ -619,7 +632,11 @@ class Evaluation:
         """Result-file attributes: provenance of the run, timing totals in seconds (`time_target_s` is the main thread's
         wait for targets, `time_target_read_s` the seconds the target source's worker spent reading) and read counters."""
         timing = self.timing if timing is None else timing
-        attrs = dict(self.forecast.provenance())
+        attrs, problems = _source_attrs(self.forecast, _REGISTERED_RESERVED if self._registered else RESULT_ATTRS)
+        for problem in problems:  # rather than losing the shard at the write
+            LOG.warning("the forecast source %s gives %s; left out of the result", self._source_name, problem)
+        if self._registered:
+            attrs["forecast"] = self._source_name
         if self.dataset is not None:
             attrs["dataset"] = self.dataset
         attrs["init_times"] = ", ".join(compress_dates(list(self.init_times if init_times is None else init_times)))
@@ -628,7 +645,10 @@ class Evaluation:
             attrs["config"] = yaml.safe_dump(self.to_config(), sort_keys=False)
         except ValueError:
             pass
-        attrs["package_versions"] = json.dumps(package_versions())
+        versions = package_versions()
+        if self._plugin is not None:
+            versions[self._plugin[0]] = self._plugin[1]
+        attrs["package_versions"] = json.dumps(versions)
         attrs.update({f"time_{phase}_s": float(timing.get(phase, 0.0)) for phase in PHASES})
         attrs["model_calls"] = int(self.model_calls)
         if self.climatology is not None:
@@ -644,8 +664,6 @@ class Evaluation:
             attrs["time_target_read_s"] = float(stats.get("read_seconds", 0.0))
             attrs["target_reads"] = int(stats.get("reads", 0))
             attrs["target_cache_hits"] = int(stats.get("cache_hits", 0))
-        for key, value in getattr(self.forecast, "stats", {}).items():
-            attrs[key] = int(value)
         return attrs
 
     @classmethod
@@ -735,8 +753,11 @@ class MultiEvaluation:
     def split_members(self, group: MemberGroup) -> None:
         """Make this process rank `group.rank` of a member group, for every dataset (see `Evaluation.split_members`):
         the rollout is split once, and every dataset scores its own block of its variables."""
-        if self.forecast is None:
-            raise ValueError("only an anemoi_inference forecast can split its members over ranks")
+        if self.forecast is None:  # each dataset has its own source, which cannot be split
+            first = next(iter(self.evaluations.values()))
+            raise ValueError(
+                f"{first._source_name} cannot split its members over ranks, only an anemoi_inference forecast can"
+            )
         for evaluation in self.evaluations.values():
             evaluation.split_members(group)
 
@@ -897,8 +918,10 @@ def _forecast_views(
         return dict.fromkeys(names, forecast), None
     if config.forecast.linear_interpolation is not None:
         spec, baseline = config.forecast.linear_interpolation, LinearInterpolationForecastSource
-    else:
+    elif config.forecast.persistence is not None:
         spec, baseline = config.forecast.persistence, PersistenceForecastSource
+    else:  # build() creates the inference and registered sources before the targets
+        raise ValueError("the configured forecast source was not built")
     return {name: baseline(targets[name], spec.timestep, spec.members) for name in names}, None
 
 
@@ -937,8 +960,24 @@ def build(
 ) -> Evaluation | MultiEvaluation:
     """An `Evaluation`, or a `MultiEvaluation` when the run scores multiple datasets; see `Evaluation.from_config`."""
     config = load_config(config)
+    registered = config.forecast.registered() if forecast is None else None
+    plugin = None
     if forecast is None and config.forecast.anemoi_inference is not None:
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
+    elif registered is not None:
+        factory = forecasts.registry().lookup(registered[0])
+        try:
+            forecast = factory(**registered[1])
+        except TypeError as error:  # e.g. a misspelt argument
+            raise TypeError(f"forecast.{registered[0]}: {error}") from error
+        _check_attrs(forecast, registered[0])
+        plugin = plugin_distribution(forecasts.registry(), registered[0])
+    if registered is not None:
+        forecast_name = registered[0]
+    elif forecast is not None:
+        forecast_name = type(forecast).__name__
+    else:  # a baseline, built with its targets
+        forecast_name = next(iter(config.forecast.model_dump(exclude_none=True)))
     available = _dataset_names(config, forecast, targets)
     names = _selected_datasets(config, available)
     skipped = [name for name in available if name not in names]
@@ -961,6 +1000,8 @@ def build(
             forecast.datasets[name]
             if isinstance(forecast, InferenceForecastSource) and forecast.multi_dataset
             else forecast,
+            forecast_name,
+            f"targets.datasets.{name}.anemoi_dataset" if isinstance(config.targets, PerDataset) else None,
         )
         for name in names
     }
@@ -1000,6 +1041,9 @@ def build(
                 raise
             raise ValueError(f"dataset {name!r}: {error}") from error
         evaluations[name]._config = config
+        evaluations[name]._source_name = forecast_name
+        evaluations[name]._plugin = plugin
+        evaluations[name]._registered = registered is not None
     if skipped and isinstance(forecast, InferenceForecastSource):
         # the runner reads every dataset's inputs whether or not the dataset is scored (FR-7)
         for name in skipped:
@@ -1014,8 +1058,72 @@ def build(
     return evaluation
 
 
-def _targets_from_config(block: object, forecast: ForecastSource | None) -> TargetSource:
-    """The configured target source; without an `anemoi_dataset` mapping, the forecast source's own dataset."""
+def _attr_key(key: object) -> bool:
+    """Whether a result attr may be named `key`: a plain identifier, which keeps out the names netcdf4 reserves
+    (`_NCProperties`, ...) and the ones it refuses."""
+    return isinstance(key, str) and _ATTR_KEY.fullmatch(key) is not None
+
+
+def _attr_value(value: object, integer: bool = False) -> bool:
+    """Whether a netcdf4 attr can hold `value`: a str without NUL or lone surrogates, or a scalar of an integer or
+    float32/float64 dtype; only an integer one when `integer`."""
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return False
+        return not integer and "\x00" not in value
+    if not isinstance(value, (int, float, np.number)):
+        return False
+    dtype = np.asarray(value).dtype  # bool -> '?', 2**64 -> object, float16 -> f2
+    return dtype.kind in "iu" or (not integer and dtype.kind == "f" and dtype.itemsize in (4, 8))
+
+
+def _source_attrs(forecast: ForecastSource, reserved: Collection[str]) -> tuple[dict, list[str]]:
+    """The `provenance()` and `stats` items of `forecast` that a result attr can hold, and what is wrong with each of
+    the others: a key that is not a plain identifier or is one of the `reserved` attrs the evaluation writes itself,
+    or a value other than a str, an int or a float32/float64 scalar (an int for `stats`)."""
+    kept: dict = {}
+    problems: list[str] = []
+    for what, integer in (("provenance()", False), ("stats", True)):
+        items = getattr(forecast, "stats", {}) if integer else forecast.provenance()
+        if not isinstance(items, Mapping):
+            problems.append(f"{what} as {type(items).__name__}, not a mapping")
+            continue
+        for key, value in items.items():
+            if not _attr_key(key):
+                problems.append(
+                    f"the {what} key {key!r}, a result attr name must be a plain identifier (a letter, then letters, "
+                    "digits or underscores)"
+                )
+            elif key in reserved:
+                problems.append(f"{what}[{key!r}], a result attr the evaluation writes itself")
+            elif not _attr_value(value, integer):
+                if integer:
+                    rule = "a counter must be an int"
+                elif isinstance(value, str):
+                    rule = "a str attr must be valid UTF-8 without NUL"
+                else:
+                    rule = "a result attr must be a str, an int or a float32/64"
+                problems.append(f"{what}[{key!r}] as {type(value).__name__}, {rule}")
+            else:
+                kept[key] = int(value) if integer else value
+    return kept, problems
+
+
+def _check_attrs(forecast: ForecastSource, name: str) -> None:
+    """Refuse a `provenance()` or `stats` item that a result attr cannot hold when the source is built, so that a dry
+    run catches it; `Evaluation.attrs()` leaves out an item that turns bad later."""
+    _, problems = _source_attrs(forecast, _REGISTERED_RESERVED)
+    if problems:
+        raise ValueError(f"the forecast source {name} gives {problems[0]}")
+
+
+def _targets_from_config(
+    block: object, forecast: ForecastSource | None, name: str, where: str | None = None
+) -> TargetSource:
+    """The configured target source; without an `anemoi_dataset` mapping, the dataset the forecast source `name`
+    shares. `where` is the block's place in the config, `targets.anemoi_dataset` by default."""
     options = block.anemoi_dataset if block is not None else AnemoiDatasetConfig()
     settings = {"prefetch": options.prefetch, "cache_bytes": options.cache_bytes}
     kwargs = options.open_dataset_kwargs()
@@ -1023,6 +1131,8 @@ def _targets_from_config(block: object, forecast: ForecastSource | None) -> Targ
         return DatasetTargets(**kwargs, **settings)
     if forecast is None:
         raise ValueError("the targets block needs a dataset when the forecast source has none to share")
+    if not hasattr(forecast, "dataset_args_kwargs"):
+        raise ValueError(f"the forecast source {name} shares no dataset, give {where or 'targets.anemoi_dataset'}")
     return DatasetTargets.from_forecast(forecast, **settings)
 
 

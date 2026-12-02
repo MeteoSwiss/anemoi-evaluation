@@ -1057,6 +1057,59 @@ with their defaults under [source protocols](reference.md#source-protocols). Sou
 Python go to `Evaluation(...)`, or to `Evaluation.from_config(config, forecast=..., targets=...)`
 to keep the rest of a YAML config.
 
+### Naming a forecast source in the config
+
+For the CLI (`run`, `--shard`, `--dry-run`, then `merge`), a forecast source from another package is
+registered under the entry-point group `anemoi.evaluation.forecasts` in that package's pyproject, and
+the package is installed in the environment that runs the evaluation:
+
+```toml
+[project.entry-points."anemoi.evaluation.forecasts"]
+grib_forecast = "mytool.sources:GribForecast"
+```
+
+The config names it under `forecast:` with the keyword arguments of its constructor:
+
+```yaml
+forecast:
+  grib_forecast: {archive: /path/to/archive, members: 11}
+targets:
+  anemoi_dataset:
+    from_checkpoint: /path/to/inference-last.ckpt   # the targets a checkpoint is scored against
+variables: [2t, 10u, 10v, msl]                     # the set the checkpoint's run scores
+lead_time: 120h
+init_times: {start: 2024-01-02T00, end: 2024-01-05T12, frequency: 12h}
+output: {path: results/grib-120h-{shard}.nc}
+```
+
+- **Names.** The underscore form is canonical: `grib-forecast` names the same source and the result
+  records `grib_forecast`. Only a registered name may be spelled with dashes, never a built-in one. An
+  unknown name is refused with the built-in and the registered names; a plugin that fails to import,
+  with its distribution and the import error.
+- **Arguments.** The constructor gets the arguments in JSON form, as a re-run from the result's
+  `config` attr gets them: a date arrives as an ISO string (`2024-01-02`). `null` means no arguments.
+  `from_checkpoint` is reserved anywhere inside them.
+- **Targets.** Give `targets.anemoi_dataset` unless the source shares its dataset through
+  `dataset_args_kwargs()`. To compare with a checkpoint, `from_checkpoint: <path>` gives its targets, and
+  the checkpoint run's `variables:` list gives the same scored set.
+- **Cost.** The constructor and `check_init_times` run in the dry run and in every shard, over all
+  init times, so keep them cheap. `frames()` runs on the main thread with no read-ahead; its time is
+  `time_model_s`, and the `--step-time` estimate multiplies by the members, which overstates a source
+  that reads all members at once.
+- **Result attrs.** The result records the source's name in `forecast` and the plugin's distribution
+  and version in `package_versions`. `provenance()` and `stats` (a `dict[str, int]`) take plain
+  identifiers as keys, none of them an attr the evaluation writes itself
+  ([reference](reference.md#registered-sources)), and a str, an int or a float32/float64 as values.
+  They are checked when the source is built, so a dry run catches a bad item; an item that turns bad
+  later is left out of the file with a warning. `close()`, `stats` and `provenance()` must not raise at
+  the end of the run, which would lose the shard, as for any source. `merge` keeps the first input's
+  custom counters rather than summing them. Reading a result's `config` back with `load_config` needs
+  the plugin installed, `merge` does not. The dry-run plan shows the source's class name.
+- **Variables.** With `recorded_variables()` the run warns when the targets describe a scored variable
+  differently, for example accumulated over another period; without it nothing is checked.
+- **`base:`.** Keep `forecast:` out of a shared base: mappings merge key by key, so a leaf naming
+  another source would end up with two.
+
 ## Performance
 
 The [benchmarks](benchmarks.md) have the measured numbers and their testbeds; the knobs are:
@@ -1095,6 +1148,8 @@ Config and sources:
 | message | meaning |
 |---|---|
 | `from_checkpoint at <key> is only resolved in ...` | it was used in a nested block; move it to the top of the dataset block |
+| `unknown forecast source '...'` | a mistyped name, or the package that registers it is not installed in this environment; the message lists the built-in and the registered names |
+| `the forecast source ... shares no dataset, give targets.anemoi_dataset` | the source has no dataset for the targets to read; give one |
 | `checkpoint ... only a single mapping can be reused` | the recorded `open_dataset` arguments are not one mapping; spell the dataset out |
 | `target datasets must have one member` | the target zarr has an ensemble dimension; select a member in the `open_dataset` arguments |
 | `the checkpoint's task is '...'` | the checkpoint is neither a forecaster nor a temporal downscaler: not supported yet (MeteoSwiss/anemoi-evaluation#5). A wrong stored task can be fixed with `patch_metadata` |

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime
 import logging
+from collections.abc import Iterable
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
 from typing import Literal
@@ -14,6 +16,8 @@ from anemoi.utils.dates import as_datetime
 from anemoi.utils.dates import frequency_to_string
 from anemoi.utils.dates import frequency_to_timedelta
 from anemoi.utils.humanize import human_to_bytes
+from anemoi.utils.registry import Error
+from anemoi.utils.registry import Registry
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
@@ -23,6 +27,7 @@ from pydantic import field_validator
 from pydantic import model_validator
 
 from anemoi.evaluation import binning
+from anemoi.evaluation import forecasts
 from anemoi.evaluation import metrics as metrics_module
 from anemoi.evaluation import regions
 from anemoi.evaluation import weights
@@ -43,6 +48,62 @@ def _exactly_one(model: BaseModel, what: str) -> None:
     given = [name for name, value in model if value is not None]
     if len(given) != 1:
         raise ValueError(f"{what} needs exactly one source, got {given or 'none'}")
+
+
+def plugin_distribution(registry: Registry, name: str) -> tuple[str, str] | None:
+    """Name and version of the distribution whose entry point registers `name` in `registry`, None when none does;
+    the Registry loads its groups shortest first and keeps the last one registered, so the search runs backwards."""
+    bits = registry.package.split(".")
+    groups = [".".join([bits[0], *bits[1:index], bits[-1]]) for index in range(1, len(bits))]
+    for group in reversed(groups):  # e.g. anemoi.evaluation.forecasts, then anemoi.forecasts
+        for entry_point in reversed(list(entry_points(group=group))):
+            if entry_point.name.replace("-", "_") == name and entry_point.dist is not None:
+                return entry_point.dist.name, entry_point.dist.version
+    return None
+
+
+def _refuse_dashed_built_ins(value: object, built_in: Iterable[str], what: str) -> None:
+    """Refuse a built-in source key of the block `value` spelled with dashes: only a registered name may be."""
+    if isinstance(value, dict):
+        for key in value:
+            name = str(key).replace("-", "_")
+            if name != str(key) and name in built_in:
+                raise ValueError(
+                    f"write {what}.{name}, not {what}.{key}: built-in sources are spelled with underscores"
+                )
+
+
+def _registered_sources(value: object, built_in: Iterable[str], registry: Registry, what: str) -> object:
+    """A source block with its keys in canonical underscore form and every key that is not one of `built_in` looked up
+    in `registry`, its null arguments as `{}`; the built-in keys never touch the registry, and only a registered name
+    may be spelled with dashes."""
+    if not isinstance(value, dict):
+        return value
+    built_in = list(built_in)
+    _refuse_dashed_built_ins(value, built_in, what)
+    canonical = {}
+    for key, kwargs in value.items():
+        name = str(key).replace("-", "_")
+        if name in canonical:
+            raise ValueError(f"{what} gives {name!r} twice, spelled with dashes and with underscores")
+        if name not in built_in:
+            factory = registry.lookup(name, return_none=True)
+            if factory is None:
+                registered = sorted(entry.replace("-", "_") for entry in registry.registered)
+                hint = f"the registered ones {registered}" if registered else "none is registered"
+                raise ValueError(
+                    f"unknown {what} source {name!r}: the built-in ones are {built_in}, {hint}; a plugin registers "
+                    f"its name under the entry-point group {registry.package} once installed in this environment"
+                )
+            if isinstance(factory, Error):
+                distribution = plugin_distribution(registry, name)
+                origin = f" (from {' '.join(distribution)})" if distribution else ""
+                raise ValueError(f"{what} source {name!r}{origin} failed to load: {factory.error!r}") from factory.error
+            kwargs = {} if kwargs is None else kwargs
+            if not isinstance(kwargs, dict):
+                raise ValueError(f"{what}.{name} must be a mapping of keyword arguments, got {type(kwargs).__name__}")
+        canonical[name] = kwargs
+    return canonical
 
 
 class _Model(BaseModel):
@@ -149,16 +210,32 @@ class LinearInterpolationConfig(PersistenceConfig):
 
 
 class ForecastConfig(_Model):
-    """Forecast source, exactly one key."""
+    """Forecast source, exactly one key: a built-in source, or a name registered under the entry-point group
+    `anemoi.evaluation.forecasts` with the keyword arguments of its factory."""
+
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, dict[str, Any]]
 
     anemoi_inference: AnemoiInferenceConfig | None = None
     persistence: PersistenceConfig | None = None
     linear_interpolation: LinearInterpolationConfig | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _registered(cls, value: object) -> object:
+        return _registered_sources(value, cls.model_fields, forecasts.registry(), "forecast")
+
     @model_validator(mode="after")
     def _one_source(self) -> ForecastConfig:
         _exactly_one(self, "forecast")
         return self
+
+    def registered(self) -> tuple[str, dict[str, Any]] | None:
+        """Name and factory arguments, in JSON form, of a registered source; None for a built-in one."""
+        if not self.model_extra:
+            return None
+        name = next(iter(self.model_extra))
+        return name, self.model_dump(mode="json")[name]
 
 
 class AnemoiDatasetConfig(BaseModel):
@@ -517,6 +594,7 @@ def resolve_from_checkpoint(config: dict) -> dict:
     arguments; `from_checkpoint: true` means the checkpoint of the `anemoi_inference` forecast."""
     config = dict(config)
     forecast = config.get("forecast") if isinstance(config.get("forecast"), dict) else {}
+    _refuse_dashed_built_ins(forecast, ForecastConfig.model_fields, "forecast")
     inference = forecast.get("anemoi_inference") if isinstance(forecast.get("anemoi_inference"), dict) else None
     checkpoint = inference.get("checkpoint") if inference is not None else None
     if inference is not None:

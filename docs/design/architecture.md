@@ -342,11 +342,12 @@ configured ones.
 
 A pydantic model of the `Evaluation` arguments. Every model forbids unknown keys except the two
 pass-through blocks (`anemoi_inference` and `anemoi_dataset`), whose extra keys go to the runner
-configuration and to `open_dataset` respectively. Weight and region specs are single-key models
-with a `build(grid, forecast, targets)` method, so the YAML vocabulary and the builders of 3.8 stay
-in step. `targets`, `variables`, `weights`, `regions` and `climatology` additionally accept a
-`datasets: {name: block}` mapping (`PerDataset`), which `per_dataset()` resolves against the
-checkpoint's dataset names: all or none, and no name the checkpoint does not have, which is
+configuration and to `open_dataset` respectively, and `forecast`, whose one extra key must be a name
+in the forecast-source registry; the built-in keys never look it up. Weight and region specs are
+single-key models with a `build(grid, forecast, targets)` method, so the YAML vocabulary and the
+builders of 3.8 stay in step. `targets`, `variables`, `weights`, `regions` and `climatology`
+additionally accept a `datasets: {name: block}` mapping (`PerDataset`), which `per_dataset()` resolves
+against the checkpoint's dataset names: all or none, and no name the checkpoint does not have, which is
 anemoi-inference's own rule for its per-dataset run-config entries.
 
 Two resolutions happen on the raw mapping before validation, in this order: `resolve_base()`
@@ -540,7 +541,7 @@ unit test with an interleaving fake source checks this.
 
 | point | how |
 |---|---|
-| a new forecast source | subclass `ForecastSourceBase` and override the capabilities you can provide |
+| a new forecast source | subclass `ForecastSourceBase` and override the capabilities you can provide; to name it in a YAML config, register its factory under the entry-point group `anemoi.evaluation.forecasts` of an installed distribution (`forecasts.registry()`, the anemoi-utils `Registry`) |
 | a new target source | subclass `TargetSourceBase`; read-ahead, availability and sub-grids are optional |
 | a new climatology | subclass `ClimatologySourceBase`, returning a read-only `(V, N)` tensor |
 | a new statistic | subclass `Statistic`, declaring its name, minimum members and `aux` |

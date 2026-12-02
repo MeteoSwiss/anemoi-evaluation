@@ -24,14 +24,24 @@
   processing, accumulation period or type of level, as anemoi-transform compares them. The result file
   records each variable's accumulation `period` next to `param` and `level`, and `merge` refuses inputs
   whose `param`, `level` or `period` disagree.
+* A forecast source from another package can be named in the YAML config, `forecast: {name: kwargs}`, once
+  the package registers it under the entry-point group `anemoi.evaluation.forecasts`. The CLI runs, shards,
+  plans and merges it like a built-in source, and the result records its name in `forecast` and the
+  plugin's version in `package_versions`.
 
 ### Fixes
 
+* A forecast source that shares no dataset, given from Python without `targets.anemoi_dataset`, is refused
+  with a message naming the block to give instead of an `AttributeError`.
 * `spherical_voronoi` weights work with anemoi-graphs main, where `compute_area_weights` became private, as well
   as with earlier releases.
 
 ### Changes
 
+* A forecast source's `provenance()` and `stats` items that a result attr cannot hold, or that name an attr
+  the evaluation writes itself, are left out of the result with a warning, also for sources given from
+  Python. Before, they failed the write or overrode the evaluation's attrs, and a `stats` value that is not
+  an integer was converted.
 * The node reduction and the ensemble mean are taken one variable at a time. Results differ from 0.4.0
   in the last float64 bits, and files of both versions still merge.
 
