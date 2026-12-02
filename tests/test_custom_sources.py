@@ -33,6 +33,7 @@ CONFIG = {
 }
 INFERENCE = {"anemoi_inference": {"checkpoint": "/x/inference-last.ckpt"}}
 PERSISTENCE = {"persistence": {"timestep": "6h", "members": 2}}
+FROM = {"from_checkpoint": True}
 
 
 def make_targets(seed: int, n: int = 30) -> ArrayTargets:
@@ -115,8 +116,14 @@ def test_registered_names_validate(registry, monkeypatch):
         load_config({**CONFIG, "forecast": {"kwargs_fake": 3}})
     with pytest.raises(ValidationError, match="twice"):
         load_config({**CONFIG, "forecast": {"kwargs_fake": {}, "kwargs-fake": {}}})
-    with pytest.raises(ValidationError, match="write forecast.anemoi_inference, not forecast.anemoi-inference"):
-        load_config({**CONFIG, "forecast": {"anemoi-inference": INFERENCE["anemoi_inference"]}})
+    dashed = {"anemoi-inference": INFERENCE["anemoi_inference"]}
+    for config in (
+        {**CONFIG, "forecast": dashed},
+        {**CONFIG, "forecast": {"anemoi-inference": {**dashed["anemoi-inference"], "input": {"dataset": FROM}}}},
+        {**CONFIG, "forecast": dashed, "targets": {"anemoi_dataset": FROM}},
+    ):
+        with pytest.raises(ValueError, match="write forecast.anemoi_inference, not forecast.anemoi-inference"):
+            load_config(config)
     with pytest.raises(ValidationError, match="exactly one source"):
         load_config({**CONFIG, "forecast": {"kwargs_fake": {}, **PERSISTENCE}})
     with pytest.raises(ValueError, match="from_checkpoint"):

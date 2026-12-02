@@ -62,6 +62,17 @@ def plugin_distribution(registry: Registry, name: str) -> tuple[str, str] | None
     return None
 
 
+def _refuse_dashed_built_ins(value: object, built_in: Iterable[str], what: str) -> None:
+    """Refuse a built-in source key of the block `value` spelled with dashes: only a registered name may be."""
+    if isinstance(value, dict):
+        for key in value:
+            name = str(key).replace("-", "_")
+            if name != str(key) and name in built_in:
+                raise ValueError(
+                    f"write {what}.{name}, not {what}.{key}: built-in sources are spelled with underscores"
+                )
+
+
 def _registered_sources(value: object, built_in: Iterable[str], registry: Registry, what: str) -> object:
     """A source block with its keys in canonical underscore form and every key that is not one of `built_in` looked up
     in `registry`, its null arguments as `{}`; the built-in keys never touch the registry, and only a registered name
@@ -69,17 +80,13 @@ def _registered_sources(value: object, built_in: Iterable[str], registry: Regist
     if not isinstance(value, dict):
         return value
     built_in = list(built_in)
+    _refuse_dashed_built_ins(value, built_in, what)
     canonical = {}
     for key, kwargs in value.items():
         name = str(key).replace("-", "_")
         if name in canonical:
             raise ValueError(f"{what} gives {name!r} twice, spelled with dashes and with underscores")
-        if name in built_in:
-            if str(key) != name:
-                raise ValueError(
-                    f"write {what}.{name}, not {what}.{key}: built-in sources are spelled with underscores"
-                )
-        else:
+        if name not in built_in:
             factory = registry.lookup(name, return_none=True)
             if factory is None:
                 registered = sorted(entry.replace("-", "_") for entry in registry.registered)
@@ -587,6 +594,7 @@ def resolve_from_checkpoint(config: dict) -> dict:
     arguments; `from_checkpoint: true` means the checkpoint of the `anemoi_inference` forecast."""
     config = dict(config)
     forecast = config.get("forecast") if isinstance(config.get("forecast"), dict) else {}
+    _refuse_dashed_built_ins(forecast, ForecastConfig.model_fields, "forecast")
     inference = forecast.get("anemoi_inference") if isinstance(forecast.get("anemoi_inference"), dict) else None
     checkpoint = inference.get("checkpoint") if inference is not None else None
     if inference is not None:
