@@ -17,6 +17,7 @@ from anemoi.evaluation.config import load_config
 from anemoi.evaluation.distributed import MemberGroup
 from anemoi.evaluation.evaluate import Evaluation
 from anemoi.evaluation.frame import Grid
+from anemoi.evaluation.output import RESULT_ATTRS
 from anemoi.evaluation.output import write
 from anemoi.evaluation.sources.anemoi_dataset import DatasetTargets
 from anemoi.evaluation.sources.fake import ArrayTargets
@@ -221,6 +222,9 @@ def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
     for key in (1, "", "a/b"):
         with pytest.raises(ValueError, match=rf"attrs_fake gives the provenance\(\) key {key!r}, a result attr name"):
             with_attrs({key: 1})
+    for key in ("dataset", "bin_kind", "shard", "time_model_s"):
+        with pytest.raises(ValueError, match=rf"provenance\(\)\['{key}'\], a result attr the evaluation writes itself"):
+            with_attrs({key: "mine"})
 
 
 def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):
@@ -241,6 +245,8 @@ def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):
     by_hand = Evaluation.from_config(str(path), forecast=SharedForecast(seed=1, members=2))
     expected = by_hand.run().to_xarray(by_hand.metrics)
     xr.testing.assert_equal(merged.drop_attrs(), expected.drop_attrs())
+    with xr.open_dataset(tmp_path / "run-0.nc") as shard:
+        assert set(shard.attrs) | set(merged.attrs) <= RESULT_ATTRS  # the source adds no attrs
     assert json.loads(merged.attrs["package_versions"])["custom-source-plugin"] == "1.2.3"
     assert "custom-source-plugin" not in json.loads(expected.attrs["package_versions"])
 

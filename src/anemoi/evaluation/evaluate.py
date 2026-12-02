@@ -43,6 +43,7 @@ from anemoi.evaluation.config import per_dataset
 from anemoi.evaluation.config import plugin_distribution
 from anemoi.evaluation.frame import Frame
 from anemoi.evaluation.metrics import Metric
+from anemoi.evaluation.output import RESULT_ATTRS
 from anemoi.evaluation.sources.anemoi_dataset import DatasetTargets
 from anemoi.evaluation.sources.anemoi_inference import DatasetForecast
 from anemoi.evaluation.sources.anemoi_inference import InferenceForecastSource
@@ -1058,6 +1059,10 @@ def _check_provenance(forecast: ForecastSource, name: str) -> None:
             raise ValueError(
                 f"the forecast source {name} gives the provenance() key {key!r}, a result attr name must be a "
                 "non-empty str without '/'"
+            )
+        if key in RESULT_ATTRS:
+            raise ValueError(
+                f"the forecast source {name} gives provenance()[{key!r}], a result attr the evaluation writes itself"
             )
         if not _attr_value(value):
             raise ValueError(
