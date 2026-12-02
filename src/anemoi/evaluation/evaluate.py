@@ -40,6 +40,7 @@ from anemoi.evaluation.config import build_weights
 from anemoi.evaluation.config import config_dataset_names
 from anemoi.evaluation.config import load_config
 from anemoi.evaluation.config import per_dataset
+from anemoi.evaluation.config import plugin_distribution
 from anemoi.evaluation.frame import Frame
 from anemoi.evaluation.metrics import Metric
 from anemoi.evaluation.sources.anemoi_dataset import DatasetTargets
@@ -633,7 +634,11 @@ class Evaluation:
             attrs["config"] = yaml.safe_dump(self.to_config(), sort_keys=False)
         except ValueError:
             pass
-        attrs["package_versions"] = json.dumps(package_versions())
+        versions = package_versions()
+        distribution = plugin_distribution(forecasts.registry(), self._registered) if self._registered else None
+        if distribution is not None:
+            versions[distribution[0]] = distribution[1]
+        attrs["package_versions"] = json.dumps(versions)
         attrs.update({f"time_{phase}_s": float(timing.get(phase, 0.0)) for phase in PHASES})
         attrs["model_calls"] = int(self.model_calls)
         if self.climatology is not None:
@@ -951,6 +956,7 @@ def build(
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
     elif registered is not None:
         forecast = forecasts.registry().lookup(registered[0])(**registered[1])
+        _check_provenance(forecast, registered[0])
     forecast_name = registered[0] if registered is not None else type(forecast).__name__
     available = _dataset_names(config, forecast, targets)
     names = _selected_datasets(config, available)
@@ -1028,6 +1034,16 @@ def build(
     evaluation = MultiEvaluation(evaluations, shared)
     evaluation._config = config
     return evaluation
+
+
+def _check_provenance(forecast: ForecastSource, name: str) -> None:
+    """Refuse a `provenance()` value that a netcdf attr cannot hold, before a run writes it after a whole shard."""
+    for key, value in forecast.provenance().items():
+        if isinstance(value, bool) or not isinstance(value, (str, int, float, np.integer, np.floating)):
+            raise ValueError(
+                f"the forecast source {name} gives provenance()[{key!r}] as {type(value).__name__}, "
+                "a result attr must be a str, int or float"
+            )
 
 
 def _targets_from_config(
