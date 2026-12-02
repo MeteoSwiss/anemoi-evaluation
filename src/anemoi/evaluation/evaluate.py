@@ -8,8 +8,11 @@ import itertools
 import json
 import logging
 import math
+import re
 import time
+from collections.abc import Collection
 from collections.abc import Iterator
+from collections.abc import Mapping
 from functools import cached_property
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version
@@ -69,6 +72,10 @@ DEFAULT_DATASET = "data"
 PACKAGES = ("anemoi-evaluation", "anemoi-inference", "anemoi-models", "anemoi-graphs", "anemoi-datasets", "torch")
 # benchmarks.md sections 7 and 9: about 90 s of cold-node startup plus about 15 s of first-call overheads.
 STARTUP_SECONDS = 105.0
+# a result attr name a forecast source may give: a letter, then letters, digits or underscores
+_ATTR_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+# the attrs a registered source may not give: the evaluation's own, and `forecast`, which names the source
+_REGISTERED_RESERVED = RESULT_ATTRS | {"forecast"}
 
 
 def init_times(
@@ -200,6 +207,7 @@ class Evaluation:
         self._config: EvaluationConfig | None = None
         self._source_name = type(forecast).__name__  # build() gives the config's name for a source it builds
         self._plugin: tuple[str, str] | None = None  # distribution and version of a registered source
+        self._registered = False  # whether build() built a registered source, which the `forecast` attr names
 
     @property
     def scored_variables(self) -> list[str]:
@@ -624,12 +632,11 @@ class Evaluation:
         """Result-file attributes: provenance of the run, timing totals in seconds (`time_target_s` is the main thread's
         wait for targets, `time_target_read_s` the seconds the target source's worker spent reading) and read counters."""
         timing = self.timing if timing is None else timing
-        attrs = dict(self.forecast.provenance())
-        for key, value in getattr(self.forecast, "stats", {}).items():
-            if _attr_key(key) and _attr_value(value, integer=True):
-                attrs[key] = int(value)
-            else:
-                LOG.warning("%s: stats[%r] is %r, not an int counter, so not recorded", self._source_name, key, value)
+        attrs, problems = _source_attrs(self.forecast, _REGISTERED_RESERVED if self._registered else RESULT_ATTRS)
+        for problem in problems:  # rather than losing the shard at the write
+            LOG.warning("the forecast source %s gives %s; left out of the result", self._source_name, problem)
+        if self._registered:
+            attrs["forecast"] = self._source_name
         if self.dataset is not None:
             attrs["dataset"] = self.dataset
         attrs["init_times"] = ", ".join(compress_dates(list(self.init_times if init_times is None else init_times)))
@@ -958,7 +965,11 @@ def build(
     if forecast is None and config.forecast.anemoi_inference is not None:
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
     elif registered is not None:
-        forecast = forecasts.registry().lookup(registered[0])(**registered[1])
+        factory = forecasts.registry().lookup(registered[0])
+        try:
+            forecast = factory(**registered[1])
+        except TypeError as error:  # e.g. a misspelt argument
+            raise TypeError(f"forecast.{registered[0]}: {error}") from error
         _check_attrs(forecast, registered[0])
         plugin = plugin_distribution(forecasts.registry(), registered[0])
     if registered is not None:
@@ -1032,6 +1043,7 @@ def build(
         evaluations[name]._config = config
         evaluations[name]._source_name = forecast_name
         evaluations[name]._plugin = plugin
+        evaluations[name]._registered = registered is not None
     if skipped and isinstance(forecast, InferenceForecastSource):
         # the runner reads every dataset's inputs whether or not the dataset is scored (FR-7)
         for name in skipped:
@@ -1047,39 +1059,64 @@ def build(
 
 
 def _attr_key(key: object) -> bool:
-    """Whether a netcdf4 attr can be named `key`."""
-    return isinstance(key, str) and bool(key) and "/" not in key
+    """Whether a result attr may be named `key`: a plain identifier, which keeps out the names netcdf4 reserves
+    (`_NCProperties`, ...) and the ones it refuses."""
+    return isinstance(key, str) and _ATTR_KEY.fullmatch(key) is not None
 
 
 def _attr_value(value: object, integer: bool = False) -> bool:
-    """Whether a netcdf4 attr can hold `value`: a str, or a scalar of an integer or float32/float64 dtype; only an
-    integer one when `integer`."""
+    """Whether a netcdf4 attr can hold `value`: a str without NUL or lone surrogates, or a scalar of an integer or
+    float32/float64 dtype; only an integer one when `integer`."""
     if isinstance(value, str):
-        return not integer
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return False
+        return not integer and "\x00" not in value
     if not isinstance(value, (int, float, np.number)):
         return False
     dtype = np.asarray(value).dtype  # bool -> '?', 2**64 -> object, float16 -> f2
     return dtype.kind in "iu" or (not integer and dtype.kind == "f" and dtype.itemsize in (4, 8))
 
 
-def _check_attrs(forecast: ForecastSource, name: str) -> None:
-    """Refuse a `provenance()` or `stats` item that a result attr cannot hold, before a run writes it after a whole
-    shard."""
-    items = (("provenance()", forecast.provenance(), False), ("stats", getattr(forecast, "stats", {}), True))
-    for what, attrs, integer in items:
-        for key, value in attrs.items():
+def _source_attrs(forecast: ForecastSource, reserved: Collection[str]) -> tuple[dict, list[str]]:
+    """The `provenance()` and `stats` items of `forecast` that a result attr can hold, and what is wrong with each of
+    the others: a key that is not a plain identifier or is one of the `reserved` attrs the evaluation writes itself,
+    or a value other than a str, an int or a float32/float64 scalar (an int for `stats`)."""
+    kept: dict = {}
+    problems: list[str] = []
+    for what, integer in (("provenance()", False), ("stats", True)):
+        items = getattr(forecast, "stats", {}) if integer else forecast.provenance()
+        if not isinstance(items, Mapping):
+            problems.append(f"{what} as {type(items).__name__}, not a mapping")
+            continue
+        for key, value in items.items():
             if not _attr_key(key):
-                raise ValueError(
-                    f"the forecast source {name} gives the {what} key {key!r}, a result attr name must be a "
-                    "non-empty str without '/'"
+                problems.append(
+                    f"the {what} key {key!r}, a result attr name must be a plain identifier (a letter, then letters, "
+                    "digits or underscores)"
                 )
-            if key in RESULT_ATTRS:
-                raise ValueError(
-                    f"the forecast source {name} gives {what}[{key!r}], a result attr the evaluation writes itself"
-                )
-            if not _attr_value(value, integer):
-                rule = "a counter must be an int" if integer else "a result attr must be a str, an int or a float32/64"
-                raise ValueError(f"the forecast source {name} gives {what}[{key!r}] as {type(value).__name__}, {rule}")
+            elif key in reserved:
+                problems.append(f"{what}[{key!r}], a result attr the evaluation writes itself")
+            elif not _attr_value(value, integer):
+                if integer:
+                    rule = "a counter must be an int"
+                elif isinstance(value, str):
+                    rule = "a str attr must be valid UTF-8 without NUL"
+                else:
+                    rule = "a result attr must be a str, an int or a float32/64"
+                problems.append(f"{what}[{key!r}] as {type(value).__name__}, {rule}")
+            else:
+                kept[key] = int(value) if integer else value
+    return kept, problems
+
+
+def _check_attrs(forecast: ForecastSource, name: str) -> None:
+    """Refuse a `provenance()` or `stats` item that a result attr cannot hold when the source is built, so that a dry
+    run catches it; `Evaluation.attrs()` leaves out an item that turns bad later."""
+    _, problems = _source_attrs(forecast, _REGISTERED_RESERVED)
+    if problems:
+        raise ValueError(f"the forecast source {name} gives {problems[0]}")
 
 
 def _targets_from_config(

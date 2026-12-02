@@ -230,10 +230,18 @@ def test_registered_source_refusals(registry, monkeypatch, tmp_path):
     ):
         with pytest.raises(ValueError, match=rf"attrs_fake gives provenance\(\)\['value'\] as {kind}, a result"):
             with_attrs({"value": value})
-    for key in (1, "", "a/b"):
-        with pytest.raises(ValueError, match=rf"attrs_fake gives the provenance\(\) key {key!r}, a result attr name"):
+    for value in ("a\x00b", "\ud800"):
+        with pytest.raises(ValueError, match=r"provenance\(\)\['value'\] as str, a str attr must be valid UTF-8"):
+            with_attrs({"value": value})
+    for key in (1, "", "a/b", "_NCProperties", " lead", "2t", "t\ud800"):
+        with pytest.raises(ValueError, match=r"attrs_fake gives the provenance\(\) key .*, a result attr name must be"):
             with_attrs({key: 1})
-    for key in ("dataset", "bin_kind", "shard", "time_model_s"):
+    for provenance, counters, what in ((None, {}, r"provenance\(\)"), ({}, [("n", 1)], "stats")):
+        monkeypatch.setattr(AttrsForecast, "given", provenance)
+        monkeypatch.setattr(AttrsForecast, "counters", counters)
+        with pytest.raises(ValueError, match=rf"the forecast source attrs_fake gives {what} as \w+, not a mapping"):
+            Evaluation.from_config({**CONFIG, "forecast": {"attrs_fake": {}}}, targets=make_targets(0))
+    for key in ("dataset", "bin_kind", "shard", "time_model_s", "forecast"):
         with pytest.raises(ValueError, match=rf"provenance\(\)\['{key}'\], a result attr the evaluation writes itself"):
             with_attrs({key: "mine"})
 
@@ -249,6 +257,44 @@ def test_registered_source_refusals(registry, monkeypatch, tmp_path):
     evaluation.forecast.counters = {"files_read": 4, "last_file": "/x.grib", "model_calls": 99}
     attrs = evaluation.run().attrs
     assert attrs["files_read"] == 4 and "last_file" not in attrs and attrs["model_calls"] == evaluation.model_calls
+    assert attrs["forecast"] == "attrs_fake"  # the registered name, as the baselines record theirs
+
+    with pytest.raises(TypeError, match=r"^forecast.kwargs_fake: .*unexpected keyword argument 'archve'") as wrong:
+        Evaluation.from_config({**CONFIG, "forecast": {"kwargs_fake": {"archve": "/x"}}}, targets=make_targets(0))
+    assert isinstance(wrong.value.__cause__, TypeError)
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_source_attrs_that_turn_bad_are_left_out(registry, monkeypatch, tmp_path, caplog, registered):
+    """A `provenance()` or `stats` item that turns bad after the build is left out with a warning, and the shard is
+    written; the evaluation's own attrs win, whether the source is registered or given from Python."""
+    registry.register("attrs_fake", AttrsForecast)
+    config = {**CONFIG, "forecast": {"attrs_fake": {"members": 2}}}
+    forecast = None if registered else AttrsForecast(members=2)
+    evaluation = Evaluation.from_config(config, forecast=forecast, targets=make_targets(0))
+    name = "attrs_fake" if registered else "AttrsForecast"
+    bad = {"none": None, "path": tmp_path, "flag": True, "a/b": 1, "bin_kind": "mine", "shard": "9/9"}
+    evaluation.forecast.given = {"kept": "yes", "forecast": "mine", **bad}
+    evaluation.forecast.counters = {"files_read": 4, "bin_by": 1, "member_ranks": 2, "dataset": 3}
+    with caplog.at_level("WARNING", logger="anemoi.evaluation.evaluate"):
+        write(evaluation.run().to_xarray(evaluation.metrics), tmp_path / "late.nc")
+    with xr.open_dataset(tmp_path / "late.nc") as written:
+        attrs = dict(written.attrs)
+    assert attrs["kept"] == "yes" and attrs["files_read"] == 4
+    assert attrs["bin_kind"] == "none" and attrs["bin_by"] == "init_time"
+    assert not {"none", "path", "flag", "a/b", "shard", "member_ranks", "dataset"} & set(attrs)
+    assert attrs["forecast"] == (name if registered else "mine")  # reserved for a registered source only
+    warnings = [record.getMessage() for record in caplog.records]
+    for key in [*bad, "bin_by", "member_ranks", "dataset", *(["forecast"] if registered else [])]:
+        assert any(f"the forecast source {name} gives" in text and repr(key) in text for text in warnings), key
+    assert not any("'kept'" in text or "'files_read'" in text for text in warnings)
+
+    caplog.clear()
+    evaluation.forecast.given, evaluation.forecast.counters = None, None
+    with caplog.at_level("WARNING", logger="anemoi.evaluation.evaluate"):
+        attrs = evaluation.run().attrs
+    assert "provenance() as NoneType, not a mapping" in caplog.text and "stats as NoneType" in caplog.text
+    assert "model_calls" in attrs
 
 
 def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):
@@ -271,7 +317,8 @@ def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):
     expected = by_hand.run().to_xarray(by_hand.metrics)
     xr.testing.assert_equal(merged.drop_attrs(), expected.drop_attrs())
     with xr.open_dataset(tmp_path / "run-0.nc") as shard:
-        assert set(shard.attrs) | set(merged.attrs) <= RESULT_ATTRS  # the source adds no attrs
+        assert set(shard.attrs) | set(merged.attrs) <= RESULT_ATTRS | {"forecast"}  # the source adds no attrs
+        assert shard.attrs["forecast"] == merged.attrs["forecast"] == "cli_fake"
     assert json.loads(merged.attrs["package_versions"])["custom-source-plugin"] == "1.2.3"
     assert "custom-source-plugin" not in json.loads(expected.attrs["package_versions"])
 
