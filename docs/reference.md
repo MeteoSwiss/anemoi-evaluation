@@ -109,7 +109,8 @@ silently evaluate one shard. No other environment variable is read by the packag
 ## Configuration
 
 The config is a YAML mapping validated by the pydantic model `EvaluationConfig`. All models except the
-two pass-through blocks forbid unknown keys (`extra="forbid"`), so a typo is an error.
+two pass-through blocks forbid unknown keys (`extra="forbid"`), so a typo is an error; `forecast` also
+takes one key that is a registered source name (see [Registered sources](#registered-sources)).
 
 ### Loading
 
@@ -139,7 +140,7 @@ before validation:
 | Key | Type | Default | Semantics |
 |---|---|---|---|
 | `base` | path | absent | Not a model field: it is consumed and removed before validation. See [Loading](#loading). |
-| `forecast` | `ForecastConfig` | required | Forecast source; exactly one of `anemoi_inference`, `persistence`, `linear_interpolation`. |
+| `forecast` | `ForecastConfig` | required | Forecast source; exactly one of `anemoi_inference`, `persistence`, `linear_interpolation` or a [registered source](#registered-sources). |
 | `targets` | `TargetsConfig`, `{datasets: {name: TargetsConfig}}` or null | null | Target source. Null (or a block with no `open_dataset` keys) means the forecast source's own dataset. See [Multi-dataset checkpoints](#multi-dataset-checkpoints). |
 | `datasets` | list of str or null | null | The datasets of a multi-dataset checkpoint to score; null means every one of them. An unknown name, an empty list, or a per-dataset `datasets:` mapping that names a dataset the run does not score raises at build time. See [Multi-dataset checkpoints](#multi-dataset-checkpoints). |
 | `lead_time` | duration | required | Longest lead time to score. Must be positive; strings such as `24h`, `1d`, `6h` are accepted. Must be a multiple of the forecast timestep; for a temporal downscaler and the linear-interpolation baseline it is the window. Serialised back as a frequency string. |
@@ -227,6 +228,31 @@ init times up front.
 The same keys as `persistence`, with an explicit `targets:` block. An init time `t` is the left bound of a
 window of `lead_time`; the frame at lead `L` is `(1 - a) x(t) + a x(t + lead_time)`, `a = L / lead_time`,
 in float64 rounded to float32. An init time missing either bound produces no frames (warning).
+
+#### Registered sources
+
+Any other key names a forecast source that an installed distribution registers under the entry-point
+group `anemoi.evaluation.forecasts`; its value is the keyword arguments of the registered factory.
+
+- The key is recorded in underscore form, and a dashed key names the same source. A built-in key spelled
+  with dashes raises `write forecast.anemoi_inference, not forecast.anemoi-inference: ...`, also before
+  `from_checkpoint` is resolved. The built-in keys never look up the registry.
+- An unknown name raises with the built-in and the registered names; a registered source that fails to
+  import raises `forecast source '<name>' (from <distribution> <version>) failed to load: <error>`.
+- The value is a mapping, or null for `{}`. The factory gets its JSON-mode dump, so dates and datetimes
+  arrive as ISO strings and durations as ISO 8601 (`PT6H`), as on a re-run from the result's `config`
+  attr. A `from_checkpoint` anywhere in it raises.
+- The source is built before the targets, from its arguments only. Without an `anemoi_dataset` dataset,
+  a source with `dataset_args_kwargs()` shares its dataset with the targets; any other raises
+  `the forecast source <name> shares no dataset, give targets.anemoi_dataset`.
+- `provenance()` and `stats` are checked once, when the source is built. Keys must be non-empty strings
+  without `/`, and none of the attrs the evaluation writes itself (`output.RESULT_ATTRS`: the identity,
+  timing and counter attrs of the [NetCDF layout](#netcdf-layout) except `forcings_*`, and `config`,
+  `package_versions`, `climatology` and `climatology_nonfinite_nodes`). A `provenance()` value must be a
+  str, an integer in the int64 or uint64 range, or a float32/float64 scalar; a `stats` value such an
+  integer. A key `provenance()` adds later is not checked.
+- The plugin's distribution and version are added to `package_versions`. Loading a result's `config`
+  attr back needs the plugin installed; `merge` does not load it.
 
 ### Target source
 
@@ -786,7 +812,7 @@ Provenance:
 | `gpu`, `inference_chunks_processor`, `inference_chunks_mapper` | Recorded once the model is loaded; part of a run's numerical identity. A member group's `gpu` lists its ranks' models. |
 | `forecast` | `persistence` or `linear_interpolation`, from the baseline sources. |
 | `config` | The run's config as YAML; omitted when the objects cannot be serialised. |
-| `package_versions` | JSON of the installed `anemoi-evaluation`, `anemoi-inference`, `anemoi-models`, `anemoi-graphs`, `anemoi-datasets` and `torch` versions (null when absent). |
+| `package_versions` | JSON of the installed `anemoi-evaluation`, `anemoi-inference`, `anemoi-models`, `anemoi-graphs`, `anemoi-datasets` and `torch` versions (null when absent), plus the distribution and version of a [registered source](#registered-sources)'s plugin. |
 | `climatology`, `climatology_nonfinite_nodes` | JSON of `climatology.describe()` and of the non-finite node count per variable. |
 
 Timing, in seconds:
@@ -814,6 +840,9 @@ Counters:
 | `target_prefetch` | Effective prefetch depth. |
 | `peak_gpu_memory_bytes` | `torch.cuda.max_memory_allocated`, on CUDA only. |
 | `forcings_computed`, `forcings_hits`, `forcings_bypassed` | Forcings cache counters of the inference source. |
+
+The forecast source's `provenance()` and `stats` are written first, so the evaluation's own attrs win. A
+`stats` value that is not an integer when the file is written is left out, with a warning.
 
 ### Merging
 
@@ -852,8 +881,8 @@ unsharded control; that is a measurement of one configuration, not a guarantee.
   `--partial` / `partial=True` allows a missing shard and records the ones present as `i,j,k/n`, which a
   later merge can complete.
 
-Attributes of the merged state come from the first input, except: the timing attrs and the counters are
-summed, `peak_gpu_memory_bytes` is the maximum, `init_times` is the compressed union, `config` becomes
+Attributes of the merged state come from the first input, except: the timing attrs and the counters
+`model_calls`, `target_reads` and `target_cache_hits` are summed, `peak_gpu_memory_bytes` is the maximum, `init_times` is the compressed union, `config` becomes
 `{"merge": [...]}` of every input's config, `merged_from` lists the input paths, and `shard` is dropped
 when the set is complete. Inputs carrying different `config` attrs produce a warning, not an error.
 
@@ -1098,7 +1127,7 @@ graph_node_attribute(name: str, nodes: str = "data") -> np.ndarray
 variable_info(name: str) -> dict
 recorded_variables() -> dict[str, Variable]   # optional: the anemoi-transform variables it records
 provenance() -> dict
-stats -> dict            # property
+stats -> dict[str, int]  # property
 describe() -> dict       # must not load a model
 to_config() -> dict
 close() -> None

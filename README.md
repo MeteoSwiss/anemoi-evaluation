@@ -38,8 +38,9 @@ contents of the result file may still change between releases.
   of an `srun` or `torchrun` launch, for ensembles too large for one GPU, and write the unsplit
   run's file.
 * **Bring your own sources**: forecast, target and climatology sources are small protocols; a
-  persistence baseline, a linear-interpolation baseline, an in-memory climatology and in-memory
-  fakes are included.
+  forecast source from another installed package can be named in the YAML config through an entry
+  point. A persistence baseline, a linear-interpolation baseline, an in-memory climatology and
+  in-memory fakes are included.
 * **Low I/O**: targets are prefetched on a worker thread, with an optional decoded-row cache,
   while the model steps.
 * **Reproducible runs**: the result file records the resolved config, the package versions, the
@@ -171,6 +172,7 @@ src/anemoi/evaluation/
     regions.py           region masks
     output.py            xarray output, netcdf round trip, merging
     distributed.py       member groups: the member exchange, the gathered state, the group abort
+    forecasts/           the registry of forecast sources other packages provide through entry points
     sources/base.py      source protocols and base classes
     sources/anemoi_inference.py   forecasts from an anemoi-inference runner
     sources/anemoi_dataset.py     targets from an anemoi-datasets zarr, prefetched

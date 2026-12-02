@@ -76,8 +76,8 @@ tooling that reads result files.
 
 ### 3.1 Forecast production
 
-**FR-1** The package MUST produce forecasts in memory by running an `anemoi-inference` runner on
-a checkpoint, and MUST NOT write forecast fields to disk at any point.
+**FR-1** The package MUST produce forecasts in memory, by running an `anemoi-inference` runner on
+a checkpoint or from another forecast source, and MUST NOT write forecast fields to disk at any point.
 
 **FR-2** A run MUST support ensemble forecasts of `M >= 1` members, and every frame MUST carry a
 member axis whatever `M` is, since the ensemble statistics need all members of a step at once.
@@ -401,8 +401,8 @@ them. Private coupling to anemoi-inference MUST be minimal and isolated in named
 
 ### 4.5 I/O
 
-**NFR-18** Exactly three things MUST touch the filesystem during a run: the checkpoint, the
-target rows, and the result netcdf.
+**NFR-18** Exactly three things MUST touch the filesystem during a run: the forecast source's inputs
+(the checkpoint for an `anemoi-inference` runner), the target rows, and the result netcdf.
 
 **NFR-19** Target reading MUST cost at most one dataset row per valid time, and MUST NOT need a
 lock on the dataset handle.
