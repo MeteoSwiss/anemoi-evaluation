@@ -198,7 +198,8 @@ class Evaluation:
         self.member_group: MemberGroup | None = None
         self._block = slice(None)
         self._config: EvaluationConfig | None = None
-        self._registered: str | None = None  # the registry name of a forecast source built from the config
+        self._source_name = type(forecast).__name__  # build() gives the config's name for a source it builds
+        self._plugin: tuple[str, str] | None = None  # distribution and version of a registered source
 
     @property
     def scored_variables(self) -> list[str]:
@@ -212,16 +213,13 @@ class Evaluation:
         `anemoi.evaluation.distributed` concatenates the ranks' states on rank 0 into the unsplit run's."""
         split = getattr(self.forecast, "split_members", None)
         if split is None:
-            raise ValueError(f"{self._source_name} cannot split its members over ranks")
+            raise ValueError(
+                f"{self._source_name} cannot split its members over ranks, only an anemoi_inference forecast can"
+            )
         split(group)
         self.member_group = group
         self._block = group.block(len(self.variables))
         self.__dict__.pop("aggregator", None)
-
-    @property
-    def _source_name(self) -> str:
-        """The forecast source's registry name when the config named it, else its class name."""
-        return self._registered or type(self.forecast).__name__
 
     @cached_property
     def weights(self) -> np.ndarray:
@@ -641,9 +639,8 @@ class Evaluation:
         except ValueError:
             pass
         versions = package_versions()
-        distribution = plugin_distribution(forecasts.registry(), self._registered) if self._registered else None
-        if distribution is not None:
-            versions[distribution[0]] = distribution[1]
+        if self._plugin is not None:
+            versions[self._plugin[0]] = self._plugin[1]
         attrs["package_versions"] = json.dumps(versions)
         attrs.update({f"time_{phase}_s": float(timing.get(phase, 0.0)) for phase in PHASES})
         attrs["model_calls"] = int(self.model_calls)
@@ -749,9 +746,10 @@ class MultiEvaluation:
     def split_members(self, group: MemberGroup) -> None:
         """Make this process rank `group.rank` of a member group, for every dataset (see `Evaluation.split_members`):
         the rollout is split once, and every dataset scores its own block of its variables."""
-        if self.forecast is None:
+        if self.forecast is None:  # each dataset has its own source, which cannot be split
+            first = next(iter(self.evaluations.values()))
             raise ValueError(
-                f"{next(iter(self.evaluations.values()))._source_name} cannot split its members over ranks"
+                f"{first._source_name} cannot split its members over ranks, only an anemoi_inference forecast can"
             )
         for evaluation in self.evaluations.values():
             evaluation.split_members(group)
@@ -956,12 +954,19 @@ def build(
     """An `Evaluation`, or a `MultiEvaluation` when the run scores multiple datasets; see `Evaluation.from_config`."""
     config = load_config(config)
     registered = config.forecast.registered() if forecast is None else None
+    plugin = None
     if forecast is None and config.forecast.anemoi_inference is not None:
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
     elif registered is not None:
         forecast = forecasts.registry().lookup(registered[0])(**registered[1])
         _check_attrs(forecast, registered[0])
-    forecast_name = registered[0] if registered is not None else type(forecast).__name__
+        plugin = plugin_distribution(forecasts.registry(), registered[0])
+    if registered is not None:
+        forecast_name = registered[0]
+    elif forecast is not None:
+        forecast_name = type(forecast).__name__
+    else:  # a baseline, built with its targets
+        forecast_name = next(iter(config.forecast.model_dump(exclude_none=True)))
     available = _dataset_names(config, forecast, targets)
     names = _selected_datasets(config, available)
     skipped = [name for name in available if name not in names]
@@ -1025,7 +1030,8 @@ def build(
                 raise
             raise ValueError(f"dataset {name!r}: {error}") from error
         evaluations[name]._config = config
-        evaluations[name]._registered = registered[0] if registered is not None else None
+        evaluations[name]._source_name = forecast_name
+        evaluations[name]._plugin = plugin
     if skipped and isinstance(forecast, InferenceForecastSource):
         # the runner reads every dataset's inputs whether or not the dataset is scored (FR-7)
         for name in skipped:

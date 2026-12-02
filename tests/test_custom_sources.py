@@ -199,8 +199,9 @@ def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
     assert shared.targets is shared.forecast.targets
     per_dataset = {"datasets": {"a": {"anemoi_dataset": {}}, "b": {"anemoi_dataset": {}}}}
     multi = Evaluation.from_config({**CONFIG, "forecast": {"shared_fake": {"members": 2}}, "targets": per_dataset})
-    for evaluation in (shared, multi):
-        with pytest.raises(ValueError, match="^shared_fake cannot split its members over ranks$"):
+    persistence = Evaluation.from_config({**CONFIG, "forecast": PERSISTENCE}, targets=make_targets(1))
+    for evaluation, name in ((shared, "shared_fake"), (multi, "shared_fake"), (persistence, "persistence")):
+        with pytest.raises(ValueError, match=f"^{name} cannot split its members over ranks, only an anemoi_inference"):
             evaluation.split_members(MemberGroup(0, 2))
 
     registry.register("attrs_fake", AttrsForecast)
