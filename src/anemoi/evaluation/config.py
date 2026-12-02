@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime
 import logging
+from collections.abc import Iterable
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
 from typing import Literal
@@ -14,6 +16,8 @@ from anemoi.utils.dates import as_datetime
 from anemoi.utils.dates import frequency_to_string
 from anemoi.utils.dates import frequency_to_timedelta
 from anemoi.utils.humanize import human_to_bytes
+from anemoi.utils.registry import Error
+from anemoi.utils.registry import Registry
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
@@ -23,6 +27,7 @@ from pydantic import field_validator
 from pydantic import model_validator
 
 from anemoi.evaluation import binning
+from anemoi.evaluation import forecasts
 from anemoi.evaluation import metrics as metrics_module
 from anemoi.evaluation import regions
 from anemoi.evaluation import weights
@@ -43,6 +48,47 @@ def _exactly_one(model: BaseModel, what: str) -> None:
     given = [name for name, value in model if value is not None]
     if len(given) != 1:
         raise ValueError(f"{what} needs exactly one source, got {given or 'none'}")
+
+
+def plugin_distribution(registry: Registry, name: str) -> tuple[str, str] | None:
+    """Name and version of the distribution whose entry point registers `name` in `registry`, None when none does."""
+    bits = registry.package.split(".")
+    for index in range(1, len(bits)):  # the registry's groups, e.g. anemoi.forecasts and anemoi.evaluation.forecasts
+        group = ".".join([bits[0], *bits[1:index], bits[-1]])
+        for entry_point in entry_points(group=group):
+            if entry_point.name.replace("-", "_") == name and entry_point.dist is not None:
+                return entry_point.dist.name, entry_point.dist.version
+    return None
+
+
+def registered_sources(value: object, builtins: Iterable[str], registry: Registry, what: str) -> object:
+    """A source block with its keys in canonical underscore form and every key that is not one of `builtins` looked up
+    in `registry`, its null arguments as `{}`; the built-in keys never touch the registry."""
+    if not isinstance(value, dict):
+        return value
+    builtins = list(builtins)
+    canonical = {}
+    for key, kwargs in value.items():
+        name = str(key).replace("-", "_")
+        if name in canonical:
+            raise ValueError(f"{what} gives {name!r} twice, spelled with dashes and with underscores")
+        if name not in builtins:
+            factory = registry.lookup(name, return_none=True)
+            if factory is None:
+                registered = sorted(entry.replace("-", "_") for entry in registry.registered)
+                raise ValueError(
+                    f"unknown {what} source {name!r}: the built-in ones are {builtins}, "
+                    f"the registered ones {registered or 'none'}"
+                )
+            if isinstance(factory, Error):
+                distribution = plugin_distribution(registry, name)
+                origin = f" (from {' '.join(distribution)})" if distribution else ""
+                raise ValueError(f"{what} source {name!r}{origin} failed to load: {factory.error!r}") from factory.error
+            kwargs = {} if kwargs is None else kwargs
+            if not isinstance(kwargs, dict):
+                raise ValueError(f"{what}.{name} must be a mapping of keyword arguments, got {type(kwargs).__name__}")
+        canonical[name] = kwargs
+    return canonical
 
 
 class _Model(BaseModel):
@@ -149,16 +195,32 @@ class LinearInterpolationConfig(PersistenceConfig):
 
 
 class ForecastConfig(_Model):
-    """Forecast source, exactly one key."""
+    """Forecast source, exactly one key: a built-in source, or a name registered under the entry-point group
+    `anemoi.evaluation.forecasts` with the keyword arguments of its factory."""
+
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, dict[str, Any]]
 
     anemoi_inference: AnemoiInferenceConfig | None = None
     persistence: PersistenceConfig | None = None
     linear_interpolation: LinearInterpolationConfig | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _registered(cls, value: object) -> object:
+        return registered_sources(value, cls.model_fields, forecasts.registry(), "forecast")
+
     @model_validator(mode="after")
     def _one_source(self) -> ForecastConfig:
         _exactly_one(self, "forecast")
         return self
+
+    def registered(self) -> tuple[str, dict[str, Any]] | None:
+        """Name and factory arguments, in JSON form, of a registered source; None for a built-in one."""
+        if not self.model_extra:
+            return None
+        name = next(iter(self.model_extra))
+        return name, self.model_dump(mode="json")[name]
 
 
 class AnemoiDatasetConfig(BaseModel):
