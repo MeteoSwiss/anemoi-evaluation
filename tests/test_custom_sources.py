@@ -169,7 +169,7 @@ def test_entry_points(tmp_path, monkeypatch, request):
     assert "'broken_source'" in str(unknown.value) and "'plugin_source'" in str(unknown.value)
 
 
-def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
+def test_registered_source_end_to_end(registry):
     registry.register("kwargs_fake", KwargsForecast)
     dated = {**CONFIG, "forecast": {"kwargs-fake": {"seed": 1, "members": 2, "label": datetime.date(2024, 1, 2)}}}
     evaluation = Evaluation.from_config(dated, targets=make_targets(1))
@@ -187,6 +187,10 @@ def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
     assert rerun.to_config() == evaluation.to_config() and rerun.forecast.label == "2024-01-02"
     xr.testing.assert_equal(result, rerun.run().to_xarray(rerun.metrics))
 
+
+def test_registered_source_refusals(registry, monkeypatch, tmp_path):
+    """No dataset to share, no member split, and result attrs that a netcdf4 file cannot hold or that clash."""
+    registry.register("kwargs_fake", KwargsForecast)
     with pytest.raises(ValueError, match="kwargs_fake shares no dataset, give targets.anemoi_dataset"):
         Evaluation.from_config(CONFIG)
     with pytest.raises(ValueError, match="give targets.datasets.a.anemoi_dataset"):
@@ -249,6 +253,7 @@ def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
 
 def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):
     """run --dry-run, run --shard and merge with an installed plugin, as the run with the source given from Python."""
+    monkeypatch.setitem(sys.modules, "test_custom_sources", sys.modules[__name__])  # whatever the import mode
     install(tmp_path / "site", monkeypatch, "cli-fake = test_custom_sources:SharedForecast\n")
     monkeypatch.setattr(DatasetTargets, "from_forecast", staticmethod(lambda forecast, **settings: forecast.targets))
     path = tmp_path / "config.yaml"
