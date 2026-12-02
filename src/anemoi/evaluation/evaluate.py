@@ -196,6 +196,7 @@ class Evaluation:
         self.member_group: MemberGroup | None = None
         self._block = slice(None)
         self._config: EvaluationConfig | None = None
+        self._registered: str | None = None  # the registry name of a forecast source built from the config
 
     @property
     def scored_variables(self) -> list[str]:
@@ -209,14 +210,16 @@ class Evaluation:
         `anemoi.evaluation.distributed` concatenates the ranks' states on rank 0 into the unsplit run's."""
         split = getattr(self.forecast, "split_members", None)
         if split is None:
-            raise ValueError(
-                f"{type(self.forecast).__name__} cannot split its members over ranks, only an anemoi_inference "
-                "forecast can"
-            )
+            raise ValueError(f"{self._source_name} cannot split its members over ranks")
         split(group)
         self.member_group = group
         self._block = group.block(len(self.variables))
         self.__dict__.pop("aggregator", None)
+
+    @property
+    def _source_name(self) -> str:
+        """The forecast source's registry name when the config named it, else its class name."""
+        return self._registered or type(self.forecast).__name__
 
     @cached_property
     def weights(self) -> np.ndarray:
@@ -738,7 +741,9 @@ class MultiEvaluation:
         """Make this process rank `group.rank` of a member group, for every dataset (see `Evaluation.split_members`):
         the rollout is split once, and every dataset scores its own block of its variables."""
         if self.forecast is None:
-            raise ValueError("only an anemoi_inference forecast can split its members over ranks")
+            raise ValueError(
+                f"{next(iter(self.evaluations.values()))._source_name} cannot split its members over ranks"
+            )
         for evaluation in self.evaluations.values():
             evaluation.split_members(group)
 
@@ -1010,6 +1015,7 @@ def build(
                 raise
             raise ValueError(f"dataset {name!r}: {error}") from error
         evaluations[name]._config = config
+        evaluations[name]._registered = registered[0] if registered is not None else None
     if skipped and isinstance(forecast, InferenceForecastSource):
         # the runner reads every dataset's inputs whether or not the dataset is scored (FR-7)
         for name in skipped:
