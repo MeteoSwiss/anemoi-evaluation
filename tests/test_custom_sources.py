@@ -17,6 +17,7 @@ from anemoi.evaluation.config import load_config
 from anemoi.evaluation.distributed import MemberGroup
 from anemoi.evaluation.evaluate import Evaluation
 from anemoi.evaluation.frame import Grid
+from anemoi.evaluation.output import write
 from anemoi.evaluation.sources.anemoi_dataset import DatasetTargets
 from anemoi.evaluation.sources.fake import ArrayTargets
 from anemoi.evaluation.sources.fake import FakeForecastSource
@@ -61,15 +62,13 @@ class SharedForecast(KwargsForecast):
         return (), {"dataset": "shared"}
 
 
-class ProvenanceForecast(KwargsForecast):
-    """A registered source whose provenance records `value`."""
+class AttrsForecast(KwargsForecast):
+    """A registered source whose `provenance()` is the class attribute `given`."""
 
-    def __init__(self, value: object = None, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self.value = value
+    given: dict = {}
 
     def provenance(self) -> dict:
-        return {"archive": "/x", "value": self.value}
+        return self.given
 
 
 def install(path, monkeypatch, entry_points: str) -> Registry:
@@ -164,7 +163,7 @@ def test_entry_points(tmp_path, monkeypatch, request):
     assert "'broken_source'" in str(unknown.value) and "'plugin_source'" in str(unknown.value)
 
 
-def test_registered_source_end_to_end(registry, monkeypatch):
+def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
     registry.register("kwargs_fake", KwargsForecast)
     dated = {**CONFIG, "forecast": {"kwargs-fake": {"seed": 1, "members": 2, "label": datetime.date(2024, 1, 2)}}}
     evaluation = Evaluation.from_config(dated, targets=make_targets(1))
@@ -198,15 +197,30 @@ def test_registered_source_end_to_end(registry, monkeypatch):
         with pytest.raises(ValueError, match="^shared_fake cannot split its members over ranks$"):
             evaluation.split_members(MemberGroup(0, 2))
 
-    registry.register("provenance_fake", ProvenanceForecast)
-    assert Evaluation.from_config(
-        {**CONFIG, "forecast": {"provenance_fake": {"value": 3, "members": 2}}}, targets=make_targets(0)
-    )
-    for value, kind in (([1, 2], "list"), (True, "bool"), (None, "NoneType")):
-        with pytest.raises(ValueError, match=rf"provenance_fake gives provenance\(\)\['value'\] as {kind}, a result"):
-            Evaluation.from_config(
-                {**CONFIG, "forecast": {"provenance_fake": {"value": value}}}, targets=make_targets(0)
-            )
+    registry.register("attrs_fake", AttrsForecast)
+
+    def with_attrs(provenance: dict) -> Evaluation:
+        monkeypatch.setattr(AttrsForecast, "given", provenance)
+        return Evaluation.from_config({**CONFIG, "forecast": {"attrs_fake": {"members": 2}}}, targets=make_targets(0))
+
+    kept = {"archive": "/x", "n": 3, "f": np.float32(1.5), "u": np.uint64(2**64 - 1), "nan": float("nan")}
+    evaluation = with_attrs(kept)
+    write(evaluation.run().to_xarray(evaluation.metrics), tmp_path / "attrs.nc")
+    with xr.open_dataset(tmp_path / "attrs.nc") as written:
+        assert written.attrs["u"] == 2**64 - 1 and written.attrs["archive"] == "/x"
+    for value, kind in (
+        ([1, 2], "list"),
+        (True, "bool"),
+        (None, "NoneType"),
+        (np.float16(1), "float16"),
+        (2**64, "int"),
+        (-(2**63) - 1, "int"),
+    ):
+        with pytest.raises(ValueError, match=rf"attrs_fake gives provenance\(\)\['value'\] as {kind}, a result"):
+            with_attrs({"value": value})
+    for key in (1, "", "a/b"):
+        with pytest.raises(ValueError, match=rf"attrs_fake gives the provenance\(\) key {key!r}, a result attr name"):
+            with_attrs({key: 1})
 
 
 def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):

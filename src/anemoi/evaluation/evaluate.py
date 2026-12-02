@@ -1036,13 +1036,33 @@ def build(
     return evaluation
 
 
+def _attr_key(key: object) -> bool:
+    """Whether a netcdf4 attr can be named `key`."""
+    return isinstance(key, str) and bool(key) and "/" not in key
+
+
+def _attr_value(value: object) -> bool:
+    """Whether a netcdf4 attr can hold `value`: a str, or a scalar of an integer or float32/float64 dtype."""
+    if isinstance(value, str):
+        return True
+    if not isinstance(value, (int, float, np.number)):
+        return False
+    dtype = np.asarray(value).dtype  # bool -> '?', 2**64 -> object, float16 -> f2
+    return dtype.kind in "iu" or (dtype.kind == "f" and dtype.itemsize in (4, 8))
+
+
 def _check_provenance(forecast: ForecastSource, name: str) -> None:
-    """Refuse a `provenance()` value that a netcdf attr cannot hold, before a run writes it after a whole shard."""
+    """Refuse a `provenance()` item that a netcdf attr cannot hold, before a run writes it after a whole shard."""
     for key, value in forecast.provenance().items():
-        if isinstance(value, bool) or not isinstance(value, (str, int, float, np.integer, np.floating)):
+        if not _attr_key(key):
+            raise ValueError(
+                f"the forecast source {name} gives the provenance() key {key!r}, a result attr name must be a "
+                "non-empty str without '/'"
+            )
+        if not _attr_value(value):
             raise ValueError(
                 f"the forecast source {name} gives provenance()[{key!r}] as {type(value).__name__}, "
-                "a result attr must be a str, int or float"
+                "a result attr must be a str, an int or a float32/float64"
             )
 
 
