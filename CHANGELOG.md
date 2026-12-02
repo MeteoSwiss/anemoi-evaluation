@@ -25,6 +25,11 @@
   records each variable's accumulation `period` next to `param` and `level`, and `merge` refuses inputs
   whose `param`, `level` or `period` disagree.
 
+### Fixes
+
+* `spherical_voronoi` weights work with anemoi-graphs main, where `compute_area_weights` became private, as well
+  as with earlier releases.
+
 ### Changes
 
 * The node reduction and the ensemble mean are taken one variable at a time. Results differ from 0.4.0

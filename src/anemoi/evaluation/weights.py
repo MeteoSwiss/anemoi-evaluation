@@ -15,10 +15,15 @@ def uniform(grid: Grid) -> np.ndarray:
 
 
 def spherical_voronoi(grid: Grid) -> np.ndarray:
-    """Spherical Voronoi cell areas from anemoi-graphs."""
+    """Spherical Voronoi cell areas from anemoi-graphs, through the node attribute's public `compute`."""
+    import torch
     from anemoi.graphs.nodes.attributes import SphericalAreaWeights
+    from torch_geometric.data import HeteroData
 
-    return np.asarray(SphericalAreaWeights().compute_area_weights(grid.latlons_rad()), dtype=np.float64)
+    graph = HeteroData()
+    graph["data"].x = torch.from_numpy(grid.latlons_rad())
+    weights = SphericalAreaWeights(dtype="float64").compute(graph, "data")
+    return weights.squeeze(-1).cpu().numpy()
 
 
 def from_file(path: str | Path, grid: Grid) -> np.ndarray:
