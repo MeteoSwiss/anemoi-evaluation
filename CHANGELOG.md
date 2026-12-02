@@ -24,6 +24,15 @@
   processing, accumulation period or type of level, as anemoi-transform compares them. The result file
   records each variable's accumulation `period` next to `param` and `level`, and `merge` refuses inputs
   whose `param`, `level` or `period` disagree.
+* A forecast source from another package can be named in the YAML config, `forecast: {name: kwargs}`, once
+  the package registers it under the entry-point group `anemoi.evaluation.forecasts`. The CLI runs, shards,
+  plans and merges it like a built-in source, and the result records the plugin's version in
+  `package_versions`.
+
+### Fixes
+
+* A forecast source that shares no dataset, given from Python without `targets.anemoi_dataset`, is refused
+  with a message naming the block to give instead of an `AttributeError`.
 
 ### Changes
 
