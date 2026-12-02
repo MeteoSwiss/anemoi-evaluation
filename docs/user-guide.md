@@ -1096,16 +1096,17 @@ output: {path: results/grib-120h-{shard}.nc}
   init times, so keep them cheap. `frames()` runs on the main thread with no read-ahead; its time is
   `time_model_s`, and the `--step-time` estimate multiplies by the members, which overstates a source
   that reads all members at once.
-- **Result attrs.** `provenance()` is called and checked once, when the source is built: keys are
-  non-empty strings without `/` and none of the attrs the evaluation writes itself
-  ([reference](reference.md#registered-sources)), values a str, an int or a float32/float64. `stats` is a
-  `dict[str, int]` checked the same way; a counter that is not an int when the file is written is left
-  out with a warning, and `merge` keeps the first input's custom counters rather than summing them.
+- **Result attrs.** The result records the source's name in `forecast` and the plugin's distribution
+  and version in `package_versions`. `provenance()` and `stats` (a `dict[str, int]`) take plain
+  identifiers as keys, none of them an attr the evaluation writes itself
+  ([reference](reference.md#registered-sources)), and a str, an int or a float32/float64 as values.
+  They are checked when the source is built, so a dry run catches a bad item; an item that turns bad
+  later is left out of the file with a warning. `close()`, `stats` and `provenance()` must not raise at
+  the end of the run, which would lose the shard, as for any source. `merge` keeps the first input's
+  custom counters rather than summing them. Reading a result's `config` back with `load_config` needs
+  the plugin installed, `merge` does not. The dry-run plan shows the source's class name.
 - **Variables.** With `recorded_variables()` the run warns when the targets describe a scored variable
   differently, for example accumulated over another period; without it nothing is checked.
-- **Provenance of the result.** `package_versions` records the plugin's distribution and version.
-  Reading a result's `config` back with `load_config` needs the plugin installed, `merge` does not.
-  The dry-run plan shows the source's class name.
 - **`base:`.** Keep `forecast:` out of a shared base: mappings merge key by key, so a leaf naming
   another source would end up with two.
 

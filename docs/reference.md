@@ -239,20 +239,24 @@ group `anemoi.evaluation.forecasts`; its value is the keyword arguments of the r
   `from_checkpoint` is resolved. The built-in keys never look up the registry.
 - An unknown name raises with the built-in and the registered names; a registered source that fails to
   import raises `forecast source '<name>' (from <distribution> <version>) failed to load: <error>`.
-- The value is a mapping, or null for `{}`. The factory gets its JSON-mode dump, so dates and datetimes
-  arrive as ISO strings and durations as ISO 8601 (`PT6H`), as on a re-run from the result's `config`
-  attr. A `from_checkpoint` anywhere in it raises.
+- The value is a mapping, or null for `{}`. The factory gets its JSON-mode dump, as on a re-run from the
+  result's `config` attr: dates and datetimes arrive as ISO strings, and a `timedelta` given from Python
+  as an ISO 8601 duration (`PT6H`). A `from_checkpoint` anywhere in it raises. A `TypeError` of the
+  factory, such as an argument it does not take, is raised again as `forecast.<name>: <error>`.
 - The source is built before the targets, from its arguments only. Without an `anemoi_dataset` dataset,
   a source with `dataset_args_kwargs()` shares its dataset with the targets; any other raises
   `the forecast source <name> shares no dataset, give targets.anemoi_dataset`.
-- `provenance()` and `stats` are checked once, when the source is built. Keys must be non-empty strings
-  without `/`, and none of the attrs the evaluation writes itself (`output.RESULT_ATTRS`: the identity,
-  timing and counter attrs of the [NetCDF layout](#netcdf-layout) except `forcings_*`, and `config`,
-  `package_versions`, `climatology` and `climatology_nonfinite_nodes`). A `provenance()` value must be a
-  str, an integer in the int64 or uint64 range, or a float32/float64 scalar; a `stats` value such an
-  integer. A key `provenance()` adds later is not checked.
-- The plugin's distribution and version are added to `package_versions`. Loading a result's `config`
-  attr back needs the plugin installed; `merge` does not load it.
+- `provenance()` and `stats` must be mappings. Their keys must be plain identifiers (a letter, then
+  letters, digits or underscores), and none of the attrs the evaluation writes itself (`output.RESULT_ATTRS`:
+  the identity, timing and counter attrs of the [NetCDF layout](#netcdf-layout) except `forcings_*`, and
+  `config`, `package_versions`, `climatology` and `climatology_nonfinite_nodes`) nor `forecast`. A
+  `provenance()` value must be a str without NUL or lone surrogates, an integer in the int64 or uint64
+  range, or a float32/float64 scalar; a `stats` value such an integer. Both are checked when the source is
+  built, so a dry run catches a bad item; an item that turns bad later is left out of the result with a
+  warning ([result attrs](#netcdf-layout)).
+- The result's `forecast` attr names the source, and the plugin's distribution and version are added to
+  `package_versions`. Loading a result's `config` attr back needs the plugin installed; `merge` does not
+  load it.
 
 ### Target source
 
@@ -810,7 +814,7 @@ Provenance:
 |---|---|
 | `checkpoint`, `checkpoint_uuid`, `checkpoint_run_id` | Checkpoint identity, from the inference source. |
 | `gpu`, `inference_chunks_processor`, `inference_chunks_mapper` | Recorded once the model is loaded; part of a run's numerical identity. A member group's `gpu` lists its ranks' models. |
-| `forecast` | `persistence` or `linear_interpolation`, from the baseline sources. |
+| `forecast` | `persistence` or `linear_interpolation`, from the baseline sources; the name of a [registered source](#registered-sources), in underscore form. |
 | `config` | The run's config as YAML; omitted when the objects cannot be serialised. |
 | `package_versions` | JSON of the installed `anemoi-evaluation`, `anemoi-inference`, `anemoi-models`, `anemoi-graphs`, `anemoi-datasets` and `torch` versions (null when absent), plus the distribution and version of a [registered source](#registered-sources)'s plugin. |
 | `climatology`, `climatology_nonfinite_nodes` | JSON of `climatology.describe()` and of the non-finite node count per variable. |
@@ -841,8 +845,12 @@ Counters:
 | `peak_gpu_memory_bytes` | `torch.cuda.max_memory_allocated`, on CUDA only. |
 | `forcings_computed`, `forcings_hits`, `forcings_bypassed` | Forcings cache counters of the inference source. |
 
-The forecast source's `provenance()` and `stats` are written first, so the evaluation's own attrs win. A
-`stats` value that is not an integer when the file is written is left out, with a warning.
+The forecast source's `provenance()` and `stats` items are checked when the file is written, for every
+source, including one given from Python: an item that breaks the rules of
+[registered sources](#registered-sources) is left out with a warning naming the source and the key, so
+the evaluation's own attrs always win and the shard is written. `forecast` is reserved only for a
+registered source. A `close()`, `stats` or `provenance()` that raises at the end of the run loses the
+shard, for the built-in sources too.
 
 ### Merging
 
@@ -882,9 +890,10 @@ unsharded control; that is a measurement of one configuration, not a guarantee.
   later merge can complete.
 
 Attributes of the merged state come from the first input, except: the timing attrs and the counters
-`model_calls`, `target_reads` and `target_cache_hits` are summed, `peak_gpu_memory_bytes` is the maximum, `init_times` is the compressed union, `config` becomes
-`{"merge": [...]}` of every input's config, `merged_from` lists the input paths, and `shard` is dropped
-when the set is complete. Inputs carrying different `config` attrs produce a warning, not an error.
+`model_calls`, `target_reads` and `target_cache_hits` are summed, `peak_gpu_memory_bytes` is the maximum,
+`init_times` is the compressed union, `config` becomes `{"merge": [...]}` of every input's config,
+`merged_from` lists the input paths, and `shard` is dropped when the set is complete. Inputs carrying
+different `config` attrs produce a warning, not an error.
 
 ## Python API
 
