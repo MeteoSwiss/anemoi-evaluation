@@ -64,12 +64,17 @@ class SharedForecast(KwargsForecast):
 
 
 class AttrsForecast(KwargsForecast):
-    """A registered source whose `provenance()` is the class attribute `given`."""
+    """A registered source whose `provenance()` and `stats` are the attributes `given` and `counters`."""
 
     given: dict = {}
+    counters: dict = {}
 
     def provenance(self) -> dict:
         return self.given
+
+    @property
+    def stats(self) -> dict:
+        return self.counters
 
 
 def install(path, monkeypatch, entry_points: str) -> Registry:
@@ -200,8 +205,9 @@ def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
 
     registry.register("attrs_fake", AttrsForecast)
 
-    def with_attrs(provenance: dict) -> Evaluation:
+    def with_attrs(provenance: dict, counters: dict | None = None) -> Evaluation:
         monkeypatch.setattr(AttrsForecast, "given", provenance)
+        monkeypatch.setattr(AttrsForecast, "counters", counters or {})
         return Evaluation.from_config({**CONFIG, "forecast": {"attrs_fake": {"members": 2}}}, targets=make_targets(0))
 
     kept = {"archive": "/x", "n": 3, "f": np.float32(1.5), "u": np.uint64(2**64 - 1), "nan": float("nan")}
@@ -225,6 +231,19 @@ def test_registered_source_end_to_end(registry, monkeypatch, tmp_path):
     for key in ("dataset", "bin_kind", "shard", "time_model_s"):
         with pytest.raises(ValueError, match=rf"provenance\(\)\['{key}'\], a result attr the evaluation writes itself"):
             with_attrs({key: "mine"})
+
+    # stats: checked at build, then a counter that is not an int is left out of the attrs rather than losing the run
+    for counters, match in (
+        ({"files_read": 2.7}, r"stats\['files_read'\] as float, a counter must be an int"),
+        ({"last_file": "/x.grib"}, r"stats\['last_file'\] as str, a counter must be an int"),
+        ({"model_calls": 0}, r"stats\['model_calls'\], a result attr the evaluation writes itself"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            with_attrs({}, counters)
+    evaluation = with_attrs({}, {"files_read": 0})
+    evaluation.forecast.counters = {"files_read": 4, "last_file": "/x.grib", "model_calls": 99}
+    attrs = evaluation.run().attrs
+    assert attrs["files_read"] == 4 and "last_file" not in attrs and attrs["model_calls"] == evaluation.model_calls
 
 
 def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):

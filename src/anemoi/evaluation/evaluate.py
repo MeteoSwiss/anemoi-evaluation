@@ -627,6 +627,11 @@ class Evaluation:
         wait for targets, `time_target_read_s` the seconds the target source's worker spent reading) and read counters."""
         timing = self.timing if timing is None else timing
         attrs = dict(self.forecast.provenance())
+        for key, value in getattr(self.forecast, "stats", {}).items():
+            if _attr_key(key) and _attr_value(value, integer=True):
+                attrs[key] = int(value)
+            else:
+                LOG.warning("%s: stats[%r] is %r, not an int counter, so not recorded", self._source_name, key, value)
         if self.dataset is not None:
             attrs["dataset"] = self.dataset
         attrs["init_times"] = ", ".join(compress_dates(list(self.init_times if init_times is None else init_times)))
@@ -655,8 +660,6 @@ class Evaluation:
             attrs["time_target_read_s"] = float(stats.get("read_seconds", 0.0))
             attrs["target_reads"] = int(stats.get("reads", 0))
             attrs["target_cache_hits"] = int(stats.get("cache_hits", 0))
-        for key, value in getattr(self.forecast, "stats", {}).items():
-            attrs[key] = int(value)
         return attrs
 
     @classmethod
@@ -957,7 +960,7 @@ def build(
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
     elif registered is not None:
         forecast = forecasts.registry().lookup(registered[0])(**registered[1])
-        _check_provenance(forecast, registered[0])
+        _check_attrs(forecast, registered[0])
     forecast_name = registered[0] if registered is not None else type(forecast).__name__
     available = _dataset_names(config, forecast, targets)
     names = _selected_datasets(config, available)
@@ -1042,33 +1045,35 @@ def _attr_key(key: object) -> bool:
     return isinstance(key, str) and bool(key) and "/" not in key
 
 
-def _attr_value(value: object) -> bool:
-    """Whether a netcdf4 attr can hold `value`: a str, or a scalar of an integer or float32/float64 dtype."""
+def _attr_value(value: object, integer: bool = False) -> bool:
+    """Whether a netcdf4 attr can hold `value`: a str, or a scalar of an integer or float32/float64 dtype; only an
+    integer one when `integer`."""
     if isinstance(value, str):
-        return True
+        return not integer
     if not isinstance(value, (int, float, np.number)):
         return False
     dtype = np.asarray(value).dtype  # bool -> '?', 2**64 -> object, float16 -> f2
-    return dtype.kind in "iu" or (dtype.kind == "f" and dtype.itemsize in (4, 8))
+    return dtype.kind in "iu" or (not integer and dtype.kind == "f" and dtype.itemsize in (4, 8))
 
 
-def _check_provenance(forecast: ForecastSource, name: str) -> None:
-    """Refuse a `provenance()` item that a netcdf attr cannot hold, before a run writes it after a whole shard."""
-    for key, value in forecast.provenance().items():
-        if not _attr_key(key):
-            raise ValueError(
-                f"the forecast source {name} gives the provenance() key {key!r}, a result attr name must be a "
-                "non-empty str without '/'"
-            )
-        if key in RESULT_ATTRS:
-            raise ValueError(
-                f"the forecast source {name} gives provenance()[{key!r}], a result attr the evaluation writes itself"
-            )
-        if not _attr_value(value):
-            raise ValueError(
-                f"the forecast source {name} gives provenance()[{key!r}] as {type(value).__name__}, "
-                "a result attr must be a str, an int or a float32/float64"
-            )
+def _check_attrs(forecast: ForecastSource, name: str) -> None:
+    """Refuse a `provenance()` or `stats` item that a result attr cannot hold, before a run writes it after a whole
+    shard."""
+    items = (("provenance()", forecast.provenance(), False), ("stats", getattr(forecast, "stats", {}), True))
+    for what, attrs, integer in items:
+        for key, value in attrs.items():
+            if not _attr_key(key):
+                raise ValueError(
+                    f"the forecast source {name} gives the {what} key {key!r}, a result attr name must be a "
+                    "non-empty str without '/'"
+                )
+            if key in RESULT_ATTRS:
+                raise ValueError(
+                    f"the forecast source {name} gives {what}[{key!r}], a result attr the evaluation writes itself"
+                )
+            if not _attr_value(value, integer):
+                rule = "a counter must be an int" if integer else "a result attr must be a str, an int or a float32/64"
+                raise ValueError(f"the forecast source {name} gives {what}[{key!r}] as {type(value).__name__}, {rule}")
 
 
 def _targets_from_config(
