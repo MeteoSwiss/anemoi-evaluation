@@ -1,4 +1,5 @@
 import datetime
+import json
 import sys
 
 import anemoi.utils.registry
@@ -11,7 +12,9 @@ from anemoi.utils.registry import Registry
 from pydantic import ValidationError
 
 from anemoi.evaluation import forecasts
+from anemoi.evaluation.__main__ import main
 from anemoi.evaluation.config import load_config
+from anemoi.evaluation.distributed import MemberGroup
 from anemoi.evaluation.evaluate import Evaluation
 from anemoi.evaluation.frame import Grid
 from anemoi.evaluation.sources.anemoi_dataset import DatasetTargets
@@ -55,6 +58,31 @@ class SharedForecast(KwargsForecast):
 
     def dataset_args_kwargs(self) -> tuple[tuple, dict]:
         return (), {"dataset": "shared"}
+
+
+class ProvenanceForecast(KwargsForecast):
+    """A registered source whose provenance records `value`."""
+
+    def __init__(self, value: object = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.value = value
+
+    def provenance(self) -> dict:
+        return {"archive": "/x", "value": self.value}
+
+
+def install(path, monkeypatch, entry_points: str) -> Registry:
+    """The distribution custom-source-plugin 1.2.3 with `entry_points` installed in `path` on `sys.path`, and a fresh
+    forecast-source registry that reads it (the entry points are read on the first lookup, then cached)."""
+    info = path / "custom_source_plugin-1.2.3.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: custom-source-plugin\nVersion: 1.2.3\n")
+    (info / "entry_points.txt").write_text(f"[anemoi.evaluation.forecasts]\n{entry_points}")
+    monkeypatch.syspath_prepend(str(path))
+    monkeypatch.setattr(anemoi.utils.registry, "_BY_KIND", {})
+    fresh = Registry(forecasts.__name__)
+    monkeypatch.setattr(forecasts, "registry", lambda: fresh)
+    return fresh
 
 
 @pytest.fixture
@@ -108,23 +136,16 @@ def test_registered_names_validate(registry, monkeypatch):
 
 
 def test_entry_points(tmp_path, monkeypatch, request):
-    monkeypatch.setattr(anemoi.utils.registry, "_BY_KIND", {})
     request.addfinalizer(lambda: sys.modules.pop("custom_source_plugin", None))
     (tmp_path / "custom_source_plugin.py").write_text(
         "class Source:\n    def __init__(self, **kwargs):\n        pass\n"
     )
     (tmp_path / "custom_source_broken.py").write_text("raise ImportError('missing dependency xyz')\n")
-    info = tmp_path / "custom_source_plugin-1.2.3.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: custom-source-plugin\nVersion: 1.2.3\n")
-    (info / "entry_points.txt").write_text(
-        "[anemoi.evaluation.forecasts]\n"
-        "plugin-source = custom_source_plugin:Source\n"
-        "broken_source = custom_source_broken:Source\n"
+    fresh = install(
+        tmp_path,
+        monkeypatch,
+        "plugin-source = custom_source_plugin:Source\nbroken_source = custom_source_broken:Source\n",
     )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    fresh = Registry(forecasts.__name__)  # the entry points are read on the first lookup, then cached
-    monkeypatch.setattr(forecasts, "registry", lambda: fresh)
 
     config = load_config({**CONFIG, "forecast": {"plugin_source": {"archive": "/x"}}})
     assert config.forecast.registered() == ("plugin_source", {"archive": "/x"})
@@ -164,3 +185,43 @@ def test_registered_source_end_to_end(registry, monkeypatch):
     monkeypatch.setattr(DatasetTargets, "from_forecast", staticmethod(lambda forecast, **settings: forecast.targets))
     shared = Evaluation.from_config({**CONFIG, "forecast": {"shared_fake": {"seed": 1, "members": 2}}})
     assert shared.targets is shared.forecast.targets
+    per_dataset = {"datasets": {"a": {"anemoi_dataset": {}}, "b": {"anemoi_dataset": {}}}}
+    multi = Evaluation.from_config({**CONFIG, "forecast": {"shared_fake": {"members": 2}}, "targets": per_dataset})
+    for evaluation in (shared, multi):
+        with pytest.raises(ValueError, match="^shared_fake cannot split its members over ranks$"):
+            evaluation.split_members(MemberGroup(0, 2))
+
+    registry.register("provenance_fake", ProvenanceForecast)
+    assert Evaluation.from_config(
+        {**CONFIG, "forecast": {"provenance_fake": {"value": 3, "members": 2}}}, targets=make_targets(0)
+    )
+    for value, kind in (([1, 2], "list"), (True, "bool"), (None, "NoneType")):
+        with pytest.raises(ValueError, match=rf"provenance_fake gives provenance\(\)\['value'\] as {kind}, a result"):
+            Evaluation.from_config(
+                {**CONFIG, "forecast": {"provenance_fake": {"value": value}}}, targets=make_targets(0)
+            )
+
+
+def test_registered_source_through_the_cli(tmp_path, monkeypatch, capsys):
+    """run --dry-run, run --shard and merge with an installed plugin, as the run with the source given from Python."""
+    install(tmp_path / "site", monkeypatch, "cli-fake = test_custom_sources:SharedForecast\n")
+    monkeypatch.setattr(DatasetTargets, "from_forecast", staticmethod(lambda forecast, **settings: forecast.targets))
+    path = tmp_path / "config.yaml"
+    output = {"path": str(tmp_path / "run-{shard}.nc")}
+    path.write_text(yaml.safe_dump({**CONFIG, "forecast": {"cli_fake": {"seed": 1, "members": 2}}, "output": output}))
+
+    main(["run", str(path), "--dry-run"])
+    assert "source: SharedForecast" in capsys.readouterr().out
+    for shard in ("0/2", "1/2"):
+        main(["run", str(path), "--shard", shard])
+    main(["merge", str(tmp_path / "run-0.nc"), str(tmp_path / "run-1.nc"), "-o", str(tmp_path / "merged.nc")])
+    with xr.open_dataset(tmp_path / "merged.nc", decode_timedelta=True) as merged:
+        merged = merged.load()
+    by_hand = Evaluation.from_config(str(path), forecast=SharedForecast(seed=1, members=2))
+    expected = by_hand.run().to_xarray(by_hand.metrics)
+    xr.testing.assert_equal(merged.drop_attrs(), expected.drop_attrs())
+    assert json.loads(merged.attrs["package_versions"])["custom-source-plugin"] == "1.2.3"
+    assert "custom-source-plugin" not in json.loads(expected.attrs["package_versions"])
+
+    with pytest.raises(SystemExit, match="--member-group: cli_fake cannot split its members over ranks"):
+        main(["run", str(path), "--member-group", "--dry-run", "--ranks", "2"])
