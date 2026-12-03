@@ -8,7 +8,6 @@ import datetime
 import gc
 import hashlib
 import inspect
-import itertools
 import logging
 import math
 import os
@@ -24,6 +23,7 @@ from anemoi.utils.dates import frequency_to_string
 
 from anemoi.evaluation.frame import Frame
 from anemoi.evaluation.frame import Grid
+from anemoi.evaluation.sources import legacy_lockstep
 from anemoi.evaluation.sources.base import ForecastSourceBase
 from anemoi.evaluation.sources.base import MissingGraphError
 from anemoi.evaluation.sources.base import lead_time_steps
@@ -536,7 +536,9 @@ class InferenceForecastSource(ForecastSourceBase):
         self.member_group: MemberGroup | None = None
         self._initial: dict[str, tuple[datetime.datetime, dict]] = {}
         with self._quiet():
-            config = RunConfiguration.load({"verbosity": 0, **self.run_config, "output": "none"})
+            # the runner seeds the members from its own seed (`Runner.run_members`): this one, which the `seed`
+            # keyword takes, so the run configuration never carries another
+            config = RunConfiguration.load({"verbosity": 0, **self.run_config, "output": "none", "seed": seed})
             # before the runner is built: the `auto` runner raises on a task it has no runner for
             metadata = load_metadata(Checkpoint(config.checkpoint).path)
             patched = patched_metadata(metadata, config.patch_metadata)
@@ -799,45 +801,46 @@ class InferenceForecastSource(ForecastSourceBase):
         if self.temporal_downscaling:
             yield from self._window_frames(init_time, lead_time, variables, device)
             return
+        if not hasattr(self.runner, "run_members"):  # compatibility, see legacy_lockstep.py
+            yield from legacy_lockstep.legacy_multi_frames(self, init_time, lead_time, variables, device)
+            return
         names = list(variables)
         for name in names:
             select_variables(list(variables[name]), self.datasets[self._resolve_dataset(name)].variables)
         states = {name: self._initial_state(name, init_time) for name in self.dataset_names}
         self.runner.reference_date = None
-        # The runner enters inference mode inside each generator; interleaved generators exit out of
-        # order, so this outer guard is what restores the caller's mode.
-        with self._quiet(), torch.inference_mode():
-            members = self._member_indices()
-            generators = [
-                self.runner.run(input_states=states, lead_time=lead_time, return_numpy=False) for _ in members
-            ]
-            # reseeded before the `next()` that makes a call; every yielded step must be the scheduled one
-            schedule = self.rollout_schedule(lead_time)
+        schedule = self.rollout_schedule(lead_time)
+        with self._quiet():
+            rollout = self._run_members(states, lead_time, init_time)
+            done = 0  # every yielded step must be the scheduled one
             try:
-                for step_index in itertools.count():
-                    outputs = []
-                    call, lead = schedule[step_index] if step_index < len(schedule) else (None, None)
-                    new_call = call is not None and (step_index == 0 or schedule[step_index - 1][0] != call)
-                    for member, generator in zip(members, generators):
-                        if new_call:
-                            torch.manual_seed(member_seed(self.seed, init_time, member, call))
-                        outputs.append(next(generator, None))
-                    if all(output is None for output in outputs) and lead is None:
-                        return
-                    if any(output is None for output in outputs):
-                        raise RuntimeError(f"members out of step, or fewer outputs than scheduled, at {init_time}")
+                for outputs in rollout:
                     step, date = outputs[0][names[0]]["step"], outputs[0][names[0]]["date"]
-                    if any(output[names[0]]["step"] != step for output in outputs):
-                        raise RuntimeError(f"members out of step at {init_time} + {step}")
-                    if lead is None:
+                    if done == len(schedule):
                         raise RuntimeError(f"the runner yielded more outputs than scheduled at {init_time} + {step}")
+                    lead = schedule[done][1]
                     if step != lead:
                         raise RuntimeError(f"the runner yielded step {step} at {init_time}, lead time {lead} was due")
+                    done += 1
                     yield self._frames(init_time, step, date, variables, outputs, device)
+                if done != len(schedule):
+                    raise RuntimeError(f"fewer outputs than scheduled at {init_time}")
             finally:
-                for generator in generators:
-                    generator.close()
+                rollout.close()
                 self._initial = {}
+
+    def _run_members(
+        self, states: dict, lead_time: datetime.timedelta, init_time: datetime.datetime
+    ) -> Iterator[list[dict]]:
+        """This process's members (`_member_indices`) from `Runner.run_members`, one list of states per step. The runner
+        seeds every member's model calls from its seed (this source's) and the input state's date, which must be
+        `init_time`, naive."""
+        date = next(iter(states.values()))["date"]
+        if init_time.tzinfo is not None or date != init_time:
+            raise ValueError(f"the members are seeded from the input state's date {date}: it must be {init_time}")
+        return self.runner.run_members(
+            input_states=states, lead_time=lead_time, members=self._member_indices(), return_numpy=False
+        )
 
     def initial_frame(
         self,
@@ -889,11 +892,12 @@ class InferenceForecastSource(ForecastSourceBase):
         """A temporal downscaler's `multi_frames`: one model call per member over the window starting at
         `init_time`, one frame per output offset, the left bound skipped.
 
-        The members advance in lockstep as a forecaster's do and each member's model call is preceded by
-        `member_seed(seed, init_time, member, 0)`, `member` its index in the ensemble. The runner yields the left bound
-        first when it writes the initial state (no model call), so a member is reseeded before every `next()` until its
-        first output; its fields are numpy arrays whatever `return_numpy` says, and are copied into tensors before the
-        next `next()`. Any other step than the window's leads, or a missing one, raises."""
+        The members advance in lockstep through `Runner.run_members`, which seeds each member's model call; their
+        fields are numpy arrays whatever `return_numpy` says, and are copied into tensors before the next step. Any
+        other step than the window's leads, or a missing one, raises."""
+        if not hasattr(self.runner, "run_members"):  # compatibility, see legacy_lockstep.py
+            yield from legacy_lockstep.legacy_window_frames(self, init_time, lead_time, variables, device)
+            return
         names = list(variables)
         for name in names:
             select_variables(list(variables[name]), self.datasets[self._resolve_dataset(name)].variables)
@@ -903,30 +907,13 @@ class InferenceForecastSource(ForecastSourceBase):
             for name in self.dataset_names
         }
         self.runner.reference_date = None
-        with self._quiet(), torch.inference_mode():
-            members = self._member_indices()
-            generators = [
-                self.runner.run(input_states=states, lead_time=self.window, return_numpy=False) for _ in members
-            ]
-            called, yielded = [False] * len(members), []
+        with self._quiet():
+            rollout = self._run_members(states, self.window, init_time)
+            yielded = []
             try:
-                while True:
-                    outputs = []
-                    for local, (member, generator) in enumerate(zip(members, generators)):
-                        if not called[local]:
-                            torch.manual_seed(member_seed(self.seed, init_time, member, 0))
-                        output = next(generator, None)
-                        if output is not None and output[names[0]]["step"] > datetime.timedelta(0):
-                            called[local] = True
-                        outputs.append(output)
-                    if all(output is None for output in outputs):
-                        break
-                    if any(output is None for output in outputs):
-                        raise RuntimeError(f"members out of step at {init_time}")
+                for outputs in rollout:
                     first = outputs[0][names[0]]
                     step, date = first["step"], first["date"]
-                    if any(output[names[0]]["step"] != step for output in outputs):
-                        raise RuntimeError(f"members out of step at {init_time} + {step}")
                     if step == datetime.timedelta(0) or first.get("temporally_downscaled") is False:
                         continue  # the left bound, an input
                     if step not in leads:
@@ -934,8 +921,7 @@ class InferenceForecastSource(ForecastSourceBase):
                     yielded.append(step)
                     yield self._frames(init_time, step, date, variables, outputs, device)
             finally:
-                for generator in generators:
-                    generator.close()
+                rollout.close()
         if yielded != leads:
             raise RuntimeError(f"the runner yielded the steps {yielded} at {init_time}, the window's leads are {leads}")
 
