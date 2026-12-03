@@ -41,15 +41,11 @@ LOG = logging.getLogger(__name__)
 QUIET_LOGGERS = ("anemoi.inference", "anemoi.utils.timer")
 
 
-try:
-    from anemoi.inference.runner import member_seed
-except ImportError:  # anemoi-inference without ensemble members
-
-    def member_seed(seed: int, init_time: datetime.datetime, member: int = 0, step: int = 0) -> int:
-        """Seed of one member's forward pass `step` of an init time: a 63-bit hash of the four values, so that a
-        member does not depend on the ensemble size, on the other members or on how the rollouts are interleaved."""
-        key = f"{seed}|{init_time.isoformat()}|{member}|{step}".encode()
-        return int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big") >> 1
+def member_seed(seed: int, init_time: datetime.datetime, member: int = 0, step: int = 0) -> int:
+    """Seed of one member's forward pass `step` of an init time: a 63-bit hash of the four values, so that a member
+    does not depend on the ensemble size, on the other members or on how the rollouts are interleaved."""
+    key = f"{seed}|{init_time.isoformat()}|{member}|{step}".encode()
+    return int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big") >> 1
 
 
 def create_input_state(source: object, init_time: datetime.datetime, lagged: list[datetime.timedelta]) -> dict:
