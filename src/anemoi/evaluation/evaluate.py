@@ -60,6 +60,7 @@ from anemoi.evaluation.sources.base import compare_variables
 from anemoi.evaluation.sources.base import name_list
 from anemoi.evaluation.sources.base import select_variables
 from anemoi.evaluation.sources.climatology import ArrayClimatology
+from anemoi.evaluation.sources.downscaled_forecast import DownscaledForecastSource
 from anemoi.evaluation.sources.linear_interpolation import LinearInterpolationForecastSource
 from anemoi.evaluation.sources.persistence import PersistenceForecastSource
 
@@ -964,6 +965,8 @@ def build(
     plugin = None
     if forecast is None and config.forecast.anemoi_inference is not None:
         forecast = InferenceForecastSource(**config.forecast.anemoi_inference.model_dump())
+    elif forecast is None and config.forecast.downscaled_forecast is not None:
+        forecast = DownscaledForecastSource(**config.forecast.downscaled_forecast.model_dump())
     elif registered is not None:
         factory = forecasts.registry().lookup(registered[0])
         try:

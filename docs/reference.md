@@ -140,7 +140,7 @@ before validation:
 | Key | Type | Default | Semantics |
 |---|---|---|---|
 | `base` | path | absent | Not a model field: it is consumed and removed before validation. See [Loading](#loading). |
-| `forecast` | `ForecastConfig` | required | Forecast source; exactly one of `anemoi_inference`, `persistence`, `linear_interpolation` or a [registered source](#registered-sources). |
+| `forecast` | `ForecastConfig` | required | Forecast source; exactly one of `anemoi_inference`, `persistence`, `linear_interpolation`, `downscaled_forecast` or a [registered source](#registered-sources). |
 | `targets` | `TargetsConfig`, `{datasets: {name: TargetsConfig}}` or null | null | Target source. Null (or a block with no `open_dataset` keys) means the forecast source's own dataset. See [Multi-dataset checkpoints](#multi-dataset-checkpoints). |
 | `datasets` | list of str or null | null | The datasets of a multi-dataset checkpoint to score; null means every one of them. An unknown name, an empty list, or a per-dataset `datasets:` mapping that names a dataset the run does not score raises at build time. See [Multi-dataset checkpoints](#multi-dataset-checkpoints). |
 | `lead_time` | duration | required | Longest lead time to score. Must be positive; strings such as `24h`, `1d`, `6h` are accepted. Must be a multiple of the forecast timestep; for a temporal downscaler and the linear-interpolation baseline it is the window. Serialised back as a frequency string. |
@@ -191,6 +191,12 @@ A temporal downscaler is scored one window per init time: `lead_time` must be it
 times inside it, from one model call. The bounds are not scored unless the checkpoint outputs the right
 one. `linear_interpolation` yields `k * timestep` for `0 < k * timestep < lead_time`.
 
+`downscaled_forecast` needs a `lead_time` that is a positive multiple `K * T` of the downscaler's window
+(`the lead time must be a positive multiple of the downscaler's window ...` otherwise), and every bound
+`k * T` must be a lead time of the forecaster (`the forecaster has no output at the window bounds ...`).
+The lead times are `(k - 1) * T + offset` for every window `k = 1 .. K` and every downscaler offset, plus
+the bounds `k * T`.
+
 ### Forecast sources
 
 `forecast:` takes exactly one key.
@@ -228,6 +234,37 @@ init times up front.
 The same keys as `persistence`, with an explicit `targets:` block. An init time `t` is the left bound of a
 window of `lead_time`; the frame at lead `L` is `(1 - a) x(t) + a x(t + lead_time)`, `a = L / lead_time`,
 in float64 rounded to float32. An init time missing either bound produces no frames (warning).
+
+#### `downscaled_forecast` (`DownscaledForecastConfig`)
+
+| Key | Type | Default | Semantics |
+|---|---|---|---|
+| `forecaster` | `ForecasterConfig` | required | The forecaster, run in a worker process: an `anemoi_inference` block without `members`, plus `launcher`. |
+| `temporal_downscaler` | `ChainedInferenceConfig` | required | The temporal downscaler, run in this process: an `anemoi_inference` block without `members`. |
+| `downscaled_at_boundary` | list of str | required | Variables scored from the downscaler at the right bounds; the others are the forecaster's there. Must be `[]` for a downscaler without an output at its right bound. |
+| `members` | int >= 1 | 1 | Members of both models; downscaler member `m` downscales forecaster member `m`. |
+
+`launcher` (list of str, default `[]`) is the command prefix the worker is started behind,
+`[*launcher, sys.executable, "-c", <run anemoi.evaluation.sources.forecast_worker.main>, "--fd", N]`; `{checkpoint}`
+in it is the forecaster's checkpoint. The worker is started with the evaluation's interpreter
+(`sys.executable`), so by default it shares its virtual environment, and `launcher` changes what it imports
+first, such as other copies of anemoi-core or other anemoi packages through `PYTHONPATH`. A launcher that
+runs another interpreter and environment is untested; it works only if that environment's anemoi-evaluation
+speaks the same worker protocol, which nothing checks. `members` in either model block raises `set members once, in
+downscaled_forecast`. `from_checkpoint` in a model's `input.dataset` reads that model's checkpoint, and in
+`targets.anemoi_dataset` the downscaler's; without a `targets` block the targets are the downscaler's dataset.
+
+Window `k` of init time `t` is bounded by the forecaster's states at `t + (k - 1) T` and `t + k T`, the first
+by its initial condition (`initial_frame`), for the downscaler's prognostic variables; its forcings and
+constants are read from the downscaler's own inputs. Refused at construction, before a model loads: a
+`temporal_downscaler` checkpoint that is not one, or has more than one dataset; a `forecaster` whose task
+is not a forecaster, with more than one dataset or another grid; a prognostic variable of the downscaler
+that is not prognostic in the forecaster; an unknown variable in `downscaled_at_boundary`; and a variable
+scored from the forecaster at the bounds that the two checkpoints describe differently (units, time
+processing, accumulation period or type of level, `... add them to downscaled_at_boundary`). The source
+delivers the downscaler's variables that it predicts at the bounds: those of `downscaled_at_boundary` and
+those the forecaster predicts. An error in the worker is raised as `forecaster worker: <error>`, a
+`ValueError` when it was one; a worker that stops raises `WorkerError`.
 
 #### Registered sources
 
@@ -814,6 +851,7 @@ Provenance:
 |---|---|
 | `checkpoint`, `checkpoint_uuid`, `checkpoint_run_id` | Checkpoint identity, from the inference source. |
 | `gpu`, `inference_chunks_processor`, `inference_chunks_mapper` | Recorded once the model is loaded; part of a run's numerical identity. A member group's `gpu` lists its ranks' models. |
+| `forecaster_*` | A `downscaled_forecast`'s forecaster: its `checkpoint`, `checkpoint_uuid`, `checkpoint_run_id`, `gpu` and inference chunks, and `forecaster_anemoi_models`, the `anemoi.models` version and directory the worker imported. The unprefixed attrs are the downscaler's. |
 | `forecast` | `persistence` or `linear_interpolation`, from the baseline sources; the name of a [registered source](#registered-sources), in underscore form. |
 | `config` | The run's config as YAML; omitted when the objects cannot be serialised. |
 | `package_versions` | JSON of the installed `anemoi-evaluation`, `anemoi-inference`, `anemoi-models`, `anemoi-graphs`, `anemoi-datasets` and `torch` versions (null when absent), plus the distribution and version of a [registered source](#registered-sources)'s plugin. |
@@ -1095,6 +1133,11 @@ Diagnostic output for `--dry-run`. Its keys are not an interface and carry no co
 - `PersistenceForecastSource(targets, timestep, members=1)`: the target at init time at every lead;
   `supports_lead_zero = True`.
 - `LinearInterpolationForecastSource(targets, timestep, members=1)`: the `linear_interpolation` baseline.
+- `DownscaledForecastSource(forecaster, temporal_downscaler, downscaled_at_boundary, members=1,
+  worker_factory=...)`: the `downscaled_forecast` source; `worker_factory` (`module:name`) builds the forecaster
+  in the worker from its block, an `InferenceForecastSource` by default. Beyond the protocol: `downscaler`
+  (the in-process `InferenceForecastSource`), `worker` (`sources.forecast_worker.ForecastWorker`), `window`,
+  `dataset_args_kwargs()` and `recorded_variables()` (the downscaler's).
 - `DatasetTargets(*args, prefetch=None, cache_bytes=0, **kwargs)`: targets from
   `anemoi.datasets.open_dataset`, one row per valid time, read ahead on a single worker thread that is
   then the only thread touching the dataset, with an optional host LRU of decoded rows. Classmethods
@@ -1185,7 +1228,8 @@ checked against the targets (the baselines).
 Useful when reading the code or writing a tool against it, but not part of the public surface.
 
 - `config.load_config(source) -> EvaluationConfig` and the pydantic models `EvaluationConfig`,
-  `ForecastConfig`, `AnemoiInferenceConfig`, `PersistenceConfig`, `LinearInterpolationConfig`, `TargetsConfig`,
+  `ForecastConfig`, `AnemoiInferenceConfig`, `PersistenceConfig`, `LinearInterpolationConfig`,
+  `DownscaledForecastConfig`, `ForecasterConfig`, `ChainedInferenceConfig`, `TargetsConfig`,
   `AnemoiDatasetConfig`,
   `InitTimesRange`, `InitTimesList`, `BinsConfig`, `ClimatologyConfig`, `OutputConfig`, `Bbox`: the
   validated form of the [configuration](#configuration), with the aliases `InitTimesConfig`,
@@ -1329,6 +1373,9 @@ Consequences:
   same dates on the same grid, so caching changes no number. A request on a different grid bypasses the
   cache.
 - A temporal downscaler makes one model call per init time, so its members are seeded with `step=0`.
+- In a `downscaled_forecast` the forecaster is seeded as above with its own `seed`, and the downscaler's
+  window `k = 1 .. K` with `member_seed(seed, init_time, member, step=-k)`, its own `seed` and the init time
+  of the rollout: no forecaster call has a negative step.
 
 ## Limitations and undefined behaviour
 

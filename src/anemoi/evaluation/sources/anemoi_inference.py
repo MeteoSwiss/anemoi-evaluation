@@ -885,9 +885,12 @@ class InferenceForecastSource(ForecastSourceBase):
         lead_time: datetime.timedelta,
         variables: Mapping[str, list[str]],
         device: torch.device,
+        bounds: list[Mapping[str, Mapping[str, np.ndarray]]] | None = None,
+        seeding: tuple[datetime.datetime, int] | None = None,
     ) -> Iterator[dict[str, Frame]]:
         """A temporal downscaler's `multi_frames`: one model call per member over the window starting at
-        `init_time`, one frame per output offset, the left bound skipped.
+        `init_time`, one frame per output offset, the left bound skipped. `bounds` gives each local member's
+        prognostic fields at the two bounds by dataset, `seeding` the init time and step of `member_seed`.
 
         The members advance in lockstep as a forecaster's do and each member's model call is preceded by
         `member_seed(seed, init_time, member, 0)`, `member` its index in the ensemble. The runner yields the left bound
@@ -898,15 +901,28 @@ class InferenceForecastSource(ForecastSourceBase):
         for name in names:
             select_variables(list(variables[name]), self.datasets[self._resolve_dataset(name)].variables)
         leads = self.lead_times(lead_time)
-        states = {
-            name: window_input_state(self.runner, name, init_time, self.window, self._window_constants)
-            for name in self.dataset_names
-        }
+        members = self._member_indices()
+        if bounds is not None and len(bounds) != len(members):
+            raise ValueError(f"bounds for {len(bounds)} members, this process runs {len(members)}")
+        constants, datasets = self._window_constants, self.dataset_names
+        if bounds is None:
+            shared = {
+                name: window_input_state(self.runner, name, init_time, self.window, constants) for name in datasets
+            }
+            states = [shared] * len(members)
+        else:
+            states = [
+                {
+                    name: window_input_state(self.runner, name, init_time, self.window, constants, own[name])
+                    for name in datasets
+                }
+                for own in bounds
+            ]
+        seed_time, seed_step = (init_time, 0) if seeding is None else seeding
         self.runner.reference_date = None
         with self._quiet(), torch.inference_mode():
-            members = self._member_indices()
             generators = [
-                self.runner.run(input_states=states, lead_time=self.window, return_numpy=False) for _ in members
+                self.runner.run(input_states=state, lead_time=self.window, return_numpy=False) for state in states
             ]
             called, yielded = [False] * len(members), []
             try:
@@ -914,7 +930,7 @@ class InferenceForecastSource(ForecastSourceBase):
                     outputs = []
                     for local, (member, generator) in enumerate(zip(members, generators)):
                         if not called[local]:
-                            torch.manual_seed(member_seed(self.seed, init_time, member, 0))
+                            torch.manual_seed(member_seed(self.seed, seed_time, member, seed_step))
                         output = next(generator, None)
                         if output is not None and output[names[0]]["step"] > datetime.timedelta(0):
                             called[local] = True

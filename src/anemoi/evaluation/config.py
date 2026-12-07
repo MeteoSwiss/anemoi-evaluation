@@ -209,6 +209,38 @@ class LinearInterpolationConfig(PersistenceConfig):
     temporal downscaler; needs an explicit `targets` block."""
 
 
+class ChainedInferenceConfig(BaseModel):
+    """A model of `downscaled_forecast`: `seed`, `quiet` and `forcings_cache_bytes`, the rest goes to the runner."""
+
+    model_config = ConfigDict(extra="allow")
+
+    seed: int = 0
+    quiet: bool = True
+    forcings_cache_bytes: int = Field(2**30, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_members(cls, value: object) -> object:
+        if isinstance(value, dict) and "members" in value:
+            raise ValueError("set members once, in downscaled_forecast")
+        return value
+
+
+class ForecasterConfig(ChainedInferenceConfig):
+    """The forecaster of `downscaled_forecast`, run behind `launcher`, where `{checkpoint}` is its checkpoint."""
+
+    launcher: list[str] = []
+
+
+class DownscaledForecastConfig(_Model):
+    """A temporal downscaler after a forecaster; `downscaled_at_boundary` is required."""
+
+    forecaster: ForecasterConfig
+    temporal_downscaler: ChainedInferenceConfig
+    downscaled_at_boundary: list[str]
+    members: int = Field(1, ge=1)
+
+
 class ForecastConfig(_Model):
     """Forecast source, exactly one key: a built-in source, or a name registered under the entry-point group
     `anemoi.evaluation.forecasts` with the keyword arguments of its factory."""
@@ -219,6 +251,7 @@ class ForecastConfig(_Model):
     anemoi_inference: AnemoiInferenceConfig | None = None
     persistence: PersistenceConfig | None = None
     linear_interpolation: LinearInterpolationConfig | None = None
+    downscaled_forecast: DownscaledForecastConfig | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -537,7 +570,9 @@ def checkpoint_dataset_arguments(checkpoint: str) -> dict[str, tuple[tuple, dict
     return arguments
 
 
-def _dataset_from_checkpoint(block: dict, checkpoint: str | None, where: str) -> dict[str, dict] | None:
+def _dataset_from_checkpoint(
+    block: dict, checkpoint: str | None, where: str, owner: str = "forecast.anemoi_inference"
+) -> dict[str, dict] | None:
     """The `block` of each of the checkpoint's datasets: `from_checkpoint` replaced by that dataset's recorded
     arguments, the rest of `block` on top. None when `from_checkpoint` is false (the block stands as it is)."""
     block = dict(block)
@@ -546,10 +581,7 @@ def _dataset_from_checkpoint(block: dict, checkpoint: str | None, where: str) ->
         return None
     if source is True:
         if checkpoint is None:
-            raise ValueError(
-                f"{where}.from_checkpoint: true needs forecast.anemoi_inference.checkpoint, "
-                "give a checkpoint path instead"
-            )
+            raise ValueError(f"{where}.from_checkpoint: true needs {owner}.checkpoint, give a checkpoint path instead")
         source = checkpoint
     if not isinstance(source, str):
         raise ValueError(f"{where}.from_checkpoint must be true, false or a checkpoint path, got {source!r}")
@@ -580,7 +612,8 @@ def _check_resolved(config: Any, where: str = "") -> None:
         if FROM_CHECKPOINT in config:
             raise ValueError(
                 f"from_checkpoint at {where or 'the top level'} is only resolved in "
-                "forecast.anemoi_inference.input.dataset and targets.anemoi_dataset"
+                "forecast.anemoi_inference.input.dataset, the input.dataset of the forecast.downscaled_forecast "
+                "models and targets.anemoi_dataset"
             )
         for key, value in config.items():
             _check_resolved(value, f"{where}.{key}" if where else str(key))
@@ -589,35 +622,52 @@ def _check_resolved(config: Any, where: str = "") -> None:
             _check_resolved(value, f"{where}[{index}]")
 
 
+def _resolve_input(inference: dict, where: str) -> dict:
+    """The inference block `inference` with its `input.dataset` resolved from its own checkpoint."""
+    block = inference.get("input") if isinstance(inference.get("input"), dict) else {}
+    dataset = block.get("dataset") if isinstance(block.get("dataset"), dict) else {}
+    if FROM_CHECKPOINT not in dataset:
+        return inference
+    resolved = _dataset_from_checkpoint(dataset, inference.get("checkpoint"), f"{where}.input.dataset", where)
+    if resolved is None:
+        block = {**block, "dataset": {key: value for key, value in dataset.items() if key != FROM_CHECKPOINT}}
+    elif len(resolved) == 1:
+        block = {**block, "dataset": next(iter(resolved.values()))}
+    else:
+        # anemoi-inference keys per-dataset run-config entries by the dataset name itself
+        rest = {key: value for key, value in block.items() if key != "dataset"}
+        block = {name: {**rest, "dataset": value} for name, value in resolved.items()}
+    return {**inference, "input": block}
+
+
 def resolve_from_checkpoint(config: dict) -> dict:
     """`config` with the dataset blocks that ask for it replaced by the checkpoint's recorded `open_dataset`
-    arguments; `from_checkpoint: true` means the checkpoint of the `anemoi_inference` forecast."""
+    arguments; `from_checkpoint: true` means the checkpoint of the model whose block it is in, and for the targets that
+    of the `anemoi_inference` forecast or of the `downscaled_forecast`'s temporal downscaler."""
     config = dict(config)
     forecast = config.get("forecast") if isinstance(config.get("forecast"), dict) else {}
     _refuse_dashed_built_ins(forecast, ForecastConfig.model_fields, "forecast")
     inference = forecast.get("anemoi_inference") if isinstance(forecast.get("anemoi_inference"), dict) else None
-    checkpoint = inference.get("checkpoint") if inference is not None else None
+    checkpoint, owner = (inference.get("checkpoint") if inference is not None else None), "forecast.anemoi_inference"
     if inference is not None:
-        block = inference.get("input") if isinstance(inference.get("input"), dict) else {}
-        dataset = block.get("dataset") if isinstance(block.get("dataset"), dict) else {}
-        if FROM_CHECKPOINT in dataset:
-            where = "forecast.anemoi_inference.input.dataset"
-            resolved = _dataset_from_checkpoint(dataset, checkpoint, where)
-            if resolved is None:
-                block = {**block, "dataset": {key: value for key, value in dataset.items() if key != FROM_CHECKPOINT}}
-            elif len(resolved) == 1:
-                block = {**block, "dataset": next(iter(resolved.values()))}
-            else:
-                # anemoi-inference keys per-dataset run-config entries by the dataset name itself
-                rest = {key: value for key, value in block.items() if key != "dataset"}
-                block = {name: {**rest, "dataset": value} for name, value in resolved.items()}
-            inference = {**inference, "input": block}
-            config["forecast"] = {**forecast, "anemoi_inference": inference}
+        forecast = {**forecast, "anemoi_inference": _resolve_input(inference, owner)}
+    chained = forecast.get("downscaled_forecast") if isinstance(forecast.get("downscaled_forecast"), dict) else None
+    if chained is not None:
+        models = {
+            key: _resolve_input(chained[key], f"forecast.downscaled_forecast.{key}")
+            for key in ("forecaster", "temporal_downscaler")
+            if isinstance(chained.get(key), dict)
+        }
+        forecast = {**forecast, "downscaled_forecast": {**chained, **models}}
+        checkpoint = (models.get("temporal_downscaler") or {}).get("checkpoint")
+        owner = "forecast.downscaled_forecast.temporal_downscaler"
+    if forecast:
+        config["forecast"] = forecast
     targets = config.get("targets") if isinstance(config.get("targets"), dict) else {}
     dataset = targets.get("anemoi_dataset") if isinstance(targets.get("anemoi_dataset"), dict) else {}
     if FROM_CHECKPOINT in dataset:
         where = "targets.anemoi_dataset"
-        resolved = _dataset_from_checkpoint(dataset, checkpoint, where)
+        resolved = _dataset_from_checkpoint(dataset, checkpoint, where, owner)
         if resolved is not None:
             # the targets of a run that scores a subset are the selected datasets' only; an unknown name
             # in `datasets:` is left to the build, which names the checkpoint's datasets in its message

@@ -28,6 +28,13 @@
   the package registers it under the entry-point group `anemoi.evaluation.forecasts`. The CLI runs, shards,
   plans and merges it like a built-in source, and the result records its name in `forecast` and the
   plugin's version in `package_versions`.
+* `forecast: {downscaled_forecast: ...}` scores a temporal downscaler after a forecaster: the downscaler's windows
+  are bounded by the forecaster's states, the first by its initial condition. The forecaster runs in a worker
+  process, by default of the same Python environment, behind its own `launcher`, which can put other anemoi packages
+  first on its path (such as the anemoi-core its checkpoint was trained with), and streams its states over a socket.
+  Another environment is untested and needs an anemoi-evaluation that speaks the same worker protocol. At the right
+  bounds, the required `downscaled_at_boundary` lists the variables scored from the downscaler; the others are the
+  forecaster's. The result records the forecaster's provenance as `forecaster_*` attrs.
 
 ### Fixes
 

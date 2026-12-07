@@ -78,6 +78,7 @@ def log(*items):
 
 
 config = load_config(args.config)
+# TODO: validate forecast.downscaled_forecast (the downscaler after a forecaster worker) too.
 block = config.forecast.anemoi_inference.model_dump()
 init = as_datetime(args.init)
 forecast = ae.InferenceForecastSource(**block)

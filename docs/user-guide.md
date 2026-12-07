@@ -768,11 +768,11 @@ no such attribute.
 
 ## Temporal downscalers
 
-For now a temporal downscaler is scored between analysis bounds: it reads the analyses at `t` and
-`t + T` and is scored against the analyses in between. This measures interpolation skill and is
-meant for comparing downscalers; scoring one after a forecaster, with forecast bounds, is planned
-(MeteoSwiss/anemoi-evaluation#5). An init time is the left bound `t`, `lead_time` is the window `T`,
-the lead times are the offsets of the outputs inside it, and each init time is one model call.
+A temporal downscaler is scored between analysis bounds, or after a forecaster (next section).
+Between analysis bounds it reads the analyses at `t` and `t + T` and is scored against the analyses in
+between. This measures interpolation skill and is meant for comparing downscalers. An init time is the
+left bound `t`, `lead_time` is the window `T`, the lead times are the offsets of the outputs inside it,
+and each init time is one model call.
 
 ```yaml
 forecast:
@@ -787,6 +787,54 @@ The baseline is `linear_interpolation` between the same bounds, configured like 
 themselves linear interpolations, which the baseline matches exactly, so the run warns. On a cutout
 of an hourly LAM inside an interpolated global analysis, score the LAM as its own region
 (`regions: {lam: {grid: 0}}`). The rules and refusals are in the [reference](reference.md#lead-times).
+
+### A downscaler after a forecaster
+
+`downscaled_forecast` runs a forecaster and downscales its rollout: window `k` of an init time `t` is
+bounded by the forecaster's states at `t + kT` and `t + (k+1)T`, the first by the forecaster's initial
+condition, and `lead_time` is a multiple of the window. The lead times are every downscaler output and
+every window bound, `1h` to `lead_time` for an hourly downscaler of 6 h windows.
+
+```yaml
+forecast:
+  downscaled_forecast:
+    forecaster:
+      checkpoint: /path/to/forecaster.ckpt
+      input: {dataset: {from_checkpoint: true, start: 2024, end: 2024}}
+      launcher: [env, "PYTHONPATH=/opt/anemoi-core-0.13/models/src:/opt/anemoi-core-0.13/graphs/src"]
+      device: cuda
+    temporal_downscaler:
+      checkpoint: /path/to/temporal-downscaler.ckpt
+      input: {dataset: {from_checkpoint: true, start: 2024, end: 2024}}
+      device: cuda
+    downscaled_at_boundary: [tp, ssrd, strd]   # required; [] scores every variable from the forecaster
+    members: 1
+targets:
+  anemoi_dataset: {from_checkpoint: true}       # the downscaler's dataset
+lead_time: 120h
+```
+
+- **Two processes.** The downscaler runs in the evaluation's process, the forecaster in a worker the
+  evaluation starts as `[*launcher, <the evaluation's python>, "-c", ...]`. The worker streams its states
+  over a socket, computing its next one while the downscaler works on the current window, and nothing is
+  written to disk.
+- **One environment, other anemoi packages.** The worker is started with the evaluation's own interpreter,
+  so by default it shares its virtual environment: Python, torch, anemoi-inference and anemoi-evaluation
+  are the same. `launcher` puts other copies of individual anemoi packages in front of them, for example
+  the anemoi-core a checkpoint was trained with, through `PYTHONPATH` as above or a script that sets it and
+  runs its arguments (`{checkpoint}` in `launcher` is the forecaster's checkpoint, for a script that reads
+  the version it recorded). The evaluation itself is launched the same way for the downscaler's packages,
+  and the result records the `anemoi.models` the worker imported as `forecaster_anemoi_models`.
+- **Another environment (untested).** A launcher script may also run the worker with another interpreter
+  and virtual environment, as long as that environment has an anemoi-evaluation whose worker speaks the
+  same protocol as the evaluation's. Nothing checks this: use the same anemoi-evaluation version in both.
+- **The right bounds.** A downscaler that outputs its right bound gives two values there. The variables
+  of `downscaled_at_boundary` are scored from the downscaler, the others from the forecaster; the next
+  window starts from the forecaster's state either way. Accumulations are the usual entries: the
+  forecaster's are accumulated over its own timestep, the downscaler's over its data frequency, and a
+  variable the two checkpoints describe differently is refused unless it is listed.
+- **Members** pair up: downscaler member `m` downscales forecaster member `m`.
+- **Not supported yet:** checkpoints with more than one dataset, `--member-group` and lead 0.
 
 ## Persistence and the other included sources
 

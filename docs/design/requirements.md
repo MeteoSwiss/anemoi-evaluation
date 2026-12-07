@@ -33,9 +33,9 @@ or multiple datasets (offset forecasters included), gridded targets from an anem
 same grid, deterministic and ensemble metrics, weighting, regions, time bins, persistence and
 linear-interpolation baselines, a climatology for anomaly scores, a YAML configuration and CLI, and
 sharding with exact merging. Section 5 lists what is deliberately outside. The goal is to score
-every anemoi task: forecasters, and for now temporal downscalers between analysis bounds, are
-supported; the others (temporal downscalers with forecast bounds, spatial downscalers,
-autoencoders) are planned, see MeteoSwiss/anemoi-evaluation#5. Not supported yet either:
+every anemoi task: forecasters, and temporal downscalers between analysis bounds or after a
+forecaster, are supported; the others (temporal downscalers trained on forecast trajectories, spatial
+downscalers, autoencoders) are planned, see MeteoSwiss/anemoi-evaluation#5. Not supported yet either:
 checkpoints larger than one device (model-parallel evaluation, blocked by anemoi-inference's parallel
 runner, [`architecture.md`](architecture.md) section 9), and observations as targets, irregular point
 sets through the anemoi-datasets tabular layout. The package itself is
@@ -102,9 +102,17 @@ at every lead) as a baseline and as a model-free end-to-end check.
 **FR-40** The package MUST, for now, score a temporal downscaler between analysis bounds, one
 window per init time, against linear interpolation between the same bounds, and MUST warn when the
 targets are opened with `interpolate_frequency`.
-*Rationale: a first step that compares downscalers; forecast bounds, a downscaler after a forecaster,
-are planned (MeteoSwiss/anemoi-evaluation#5). Interpolated targets would score the distance to an
-interpolation, not to the truth.*
+*Rationale: a first step that compares downscalers; a downscaler after a forecaster is FR-43.
+Interpolated targets would score the distance to an interpolation, not to the truth.*
+
+**FR-43** The package MUST score a temporal downscaler after a forecaster: windows bounded by the
+forecaster's states, the first by its initial condition, with the two models in separate processes so
+that each may use its own anemoi-core, exchanging states in memory only. At the right bounds the variables
+scored from the downscaler MUST be listed in the config, with no default, and a variable the two
+checkpoints describe differently MUST be refused unless listed.
+*Rationale: the downscaled forecast is what an hourly product would deliver. A checkpoint loads only with
+the anemoi-core it was trained with, and two checkpoints need not share one. At a bound both models give
+a value; which one is scored is a choice of the user, and accumulations differ in period between them.*
 
 **FR-42** The package MUST warn when the targets describe a scored variable differently than the
 checkpoint's `variables_metadata` (units, time processing, accumulation period or type of level), and
@@ -475,6 +483,7 @@ the config forms and the merge checks) and, where they need a real checkpoint, b
 [`tools/`](../../tools/README.md): `validate.py` for FR-1 to FR-11, FR-40 and NFR-1 to NFR-3,
 `compare_results.py` for NFR-4, `ab_prefetch.py` for NFR-10 and NFR-20, and the run attributes
 for the rest of section 4.2. FR-41 is verified on gloo by `tests/test_member_parallel.py`, which
-compares the files of member groups with the unsplit run's, and FR-42 by
-`tests/test_variable_metadata.py`. The measurements behind every *Evidence* line above, and the
+compares the files of member groups with the unsplit run's, FR-42 by
+`tests/test_variable_metadata.py`, and FR-43 by `tests/test_downscaled_forecast.py`, with the forecaster
+in a worker subprocess. The measurements behind every *Evidence* line above, and the
 testbeds they were taken on, are in [`../benchmarks.md`](../benchmarks.md).
