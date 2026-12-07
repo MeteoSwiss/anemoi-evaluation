@@ -168,10 +168,17 @@ class ForecastWorker:
             self.process.wait()
 
 
+def _anemoi_models() -> str:
+    """The version and directory of the `anemoi.models` this process imports."""
+    try:
+        import anemoi.models
+    except ImportError:  # only with stand-in models, as in the CPU test suite: a real checkpoint needs anemoi-models
+        return "not installed"
+    return f"{getattr(anemoi.models, '__version__', 'unknown')} {list(anemoi.models.__path__)[0]}"
+
+
 def _source_info(source: object) -> tuple[dict, dict[str, np.ndarray]]:
     """What the client needs to know about the worker's source, and its grid."""
-    import anemoi.models
-
     from anemoi.evaluation.sources.anemoi_inference import recorded_variables_metadata
     from anemoi.evaluation.sources.temporal_downscaler import bound_variables
 
@@ -186,7 +193,7 @@ def _source_info(source: object) -> tuple[dict, dict[str, np.ndarray]]:
         "prognostic": bound_variables(source.runner, name),
         "recorded": {variable: entry for variable, entry in recorded.items() if variable in source.typed_variables},
         "describe": source.describe(),
-        "anemoi_models": f"{getattr(anemoi.models, '__version__', 'unknown')} {list(anemoi.models.__path__)[0]}",
+        "anemoi_models": _anemoi_models(),
     }
     return info, {"latitudes": source.grid.latitudes, "longitudes": source.grid.longitudes}
 

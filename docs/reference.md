@@ -851,7 +851,7 @@ Provenance:
 |---|---|
 | `checkpoint`, `checkpoint_uuid`, `checkpoint_run_id` | Checkpoint identity, from the inference source. |
 | `gpu`, `inference_chunks_processor`, `inference_chunks_mapper` | Recorded once the model is loaded; part of a run's numerical identity. A member group's `gpu` lists its ranks' models. |
-| `forecaster_*` | A `downscaled_forecast`'s forecaster: its `checkpoint`, `checkpoint_uuid`, `checkpoint_run_id`, `gpu` and inference chunks, and `forecaster_anemoi_models`, the `anemoi.models` version and directory the worker imported. The unprefixed attrs are the downscaler's. |
+| `forecaster_*` | A `downscaled_forecast`'s forecaster: its `checkpoint`, `checkpoint_uuid`, `checkpoint_run_id`, `gpu` and inference chunks, and `forecaster_anemoi_models`, the `anemoi.models` version and directory the worker imported (`not installed` without anemoi-models). The unprefixed attrs are the downscaler's. |
 | `forecast` | `persistence` or `linear_interpolation`, from the baseline sources; the name of a [registered source](#registered-sources), in underscore form. |
 | `config` | The run's config as YAML; omitted when the objects cannot be serialised. |
 | `package_versions` | JSON of the installed `anemoi-evaluation`, `anemoi-inference`, `anemoi-models`, `anemoi-graphs`, `anemoi-datasets` and `torch` versions (null when absent), plus the distribution and version of a [registered source](#registered-sources)'s plugin. |
