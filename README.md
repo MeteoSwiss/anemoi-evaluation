@@ -24,7 +24,9 @@ contents of the result file may still change between releases.
 * **Ensembles** as lockstep rollouts of the same runner, reseeded per member and per model call.
 * **Multi-step-output models and offset forecasters** (several lead times per forward pass, at the
   checkpoint's own offsets) are scored per output time; lead 0 can be scored from the initial state.
-* **Temporal downscalers**, for now between analysis bounds, against a linear-interpolation baseline.
+* **Temporal downscalers** between analysis bounds, against a linear-interpolation baseline, and after
+  a forecaster that runs in its own process, so the two checkpoints may need different anemoi-core
+  versions.
 * **Weights, regions and time bins**: node weights from the model graph, a file, spherical
   Voronoi areas or uniform; regions from a graph attribute, a bounding box, a sub-grid of a
   cutout or a file; bins per season, month, hour of day or init time, of the init or the valid
@@ -179,6 +181,8 @@ src/anemoi/evaluation/
     sources/persistence.py        persistence baseline
     sources/linear_interpolation.py  linear interpolation baseline of a temporal downscaler
     sources/temporal_downscaler.py   window, lead times and input state of a temporal downscaler
+    sources/downscaled_forecast.py   a temporal downscaler after a forecaster
+    sources/forecast_worker.py       a forecast source in a worker process, streamed over a socket
     sources/climatology.py        climatologies for the anomaly statistics
     sources/fake.py               in-memory synthetic sources
 tests/                   CPU-only test suite on the in-memory fakes

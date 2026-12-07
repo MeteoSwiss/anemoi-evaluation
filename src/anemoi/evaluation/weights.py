@@ -22,7 +22,9 @@ def spherical_voronoi(grid: Grid) -> np.ndarray:
 
     graph = HeteroData()
     graph["data"].x = torch.from_numpy(grid.latlons_rad())
-    weights = SphericalAreaWeights(dtype="float64").compute(graph, "data")
+    attribute = SphericalAreaWeights(dtype="float64")
+    attribute.device = "cpu"  # anemoi-graphs picks cuda:$SLURM_LOCALID, absent under --gpus-per-task=1
+    weights = attribute.compute(graph, "data")
     return weights.squeeze(-1).cpu().numpy()
 
 

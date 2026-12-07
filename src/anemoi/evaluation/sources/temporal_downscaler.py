@@ -53,10 +53,23 @@ def downscaler_window(checkpoint: object) -> tuple[datetime.timedelta, list[date
     return window, leads
 
 
+def bound_variables(runner: object, dataset: str) -> list[str]:
+    """The prognostic variables a downscaler reads at its two bounds."""
+    from anemoi.inference.variables import Variables
+
+    return list(Variables(runner.checkpoint.multi_dataset_metadata[dataset]).retrieved_prognostic_variables())
+
+
 def window_input_state(
-    runner: object, dataset: str, start: datetime.datetime, window: datetime.timedelta, constants: dict
+    runner: object,
+    dataset: str,
+    start: datetime.datetime,
+    window: datetime.timedelta,
+    constants: dict,
+    bounds: Mapping[str, np.ndarray] | None = None,
 ) -> dict:
-    """Input state of `dataset` for the window `[start, start + window]`, dated `start`.
+    """Input state of `dataset` for the window `[start, start + window]`, dated `start`; `bounds` replaces the
+    prognostics read from the dataset with `(2, N)` fields per variable.
 
     A private coupling to anemoi-inference (NFR-17): `TemporalDownscalerMultiOutRunner.execute()` builds this state
     inline and exposes no method for it, while its `run()` takes the state ready made. As there, the prognostics and
@@ -71,9 +84,12 @@ def window_input_state(
         fields = {key: np.concatenate([value, value], axis=0) for key, value in state["fields"].items()}
         constants[dataset] = {**state, "fields": fields}
     dates = [start, start + window]
-    prognostics = runner.prognostics_inputs[dataset].create_input_state(
-        dates=dates, select_reference_date=True, ref_date_index=0
-    )
+    if bounds is None:
+        prognostics = runner.prognostics_inputs[dataset].create_input_state(
+            dates=dates, select_reference_date=True, ref_date_index=0
+        )
+    else:
+        prognostics = {"date": start, "fields": {name: bounds[name] for name in bound_variables(runner, dataset)}}
     forcings = runner.dynamic_forcings_inputs[dataset].create_input_state(
         dates=dates, select_reference_date=True, ref_date_index=0
     )

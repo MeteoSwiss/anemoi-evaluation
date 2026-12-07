@@ -146,6 +146,18 @@ one model call each, through `sources/temporal_downscaler.py`; `check_runner()` 
 anemoi-inference's downscaler runner. Members are reseeded before every `next()` until their first
 output, since the runner may yield the left bound first.
 
+**A downscaler after a forecaster** (FR-43). `DownscaledForecastSource` holds the downscaler as an
+`InferenceForecastSource` in this process and the forecaster in a worker, `sources/forecast_worker.py`,
+started as `[*launcher, python, "-c", ..., "--fd", N]` with one end of a socket pair. The worker builds an
+ordinary `InferenceForecastSource` and serves `lead_times`, `check_init_times`, `provenance` and
+`frames`; a message is a JSON header followed by raw arrays, so the processes share no pickled objects
+and the worker may import another anemoi-core. The socket's buffer bounds the read-ahead: the worker
+computes its next frame while the downscaler works on the current window, then blocks on its send until it
+is read. Per window,
+`_window_frames(bounds=..., seeding=...)` replaces the prognostics `window_input_state` reads with each
+member's bound fields; the forcings are the downscaler's own. A worker that stops is seen as the end of
+the socket, and a stream that is not read to its end makes the worker unusable rather than out of step.
+
 **Lockstep members.** For one init time the source builds the initial state once, then advances
 `members` `run()` generators one step at a time, reseeding the global RNG with
 `member_seed(seed, init_time, member, call)` before each member's model call and stacking the
